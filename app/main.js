@@ -75,13 +75,13 @@
   const rows = () => (S.snap ? S.snap.document.rows : []);
 
   function newSession(document) {
+    if (S.mode !== "browse") exitMode();
+    S.editing = -1;
+    S.justInserted = -1;
     S.session = LyricEditor.create(document, {durationMs: hub.duration || Infinity});
-    S.mode = "browse";
-    S.refine = null;
-    S.sel = rows().length ? 0 : -1;
-    refresh();
-    S.sel = rows().length ? 0 : -1;
+    S.sel = 0;
     S.multi.clear();
+    refresh();
     render();
   }
 
@@ -309,7 +309,7 @@
       frag.append(el);
     });
     // 编辑中重绘时保留已输入的内容和光标。
-    const old = list.querySelector(".row-edit");
+    const old = list.querySelector(`.row[data-i="${S.editing}"] .row-edit`);
     const kept = old && {t: old.querySelector(".t").value, x: old.querySelector(".x").value, pos: old.querySelector(".x").selectionStart, focus: document.activeElement?.className};
     list.replaceChildren(frag);
     const box = list.querySelector(".row-edit");
@@ -333,10 +333,11 @@
       <button type="button" data-a="save" class="primary">保存</button>
       <button type="button" data-a="cancel">取消</button>`;
     const t = box.querySelector(".t"), x = box.querySelector(".x");
-    t.value = r.startMs === null ? "" : U.formatTime(r.startMs);
-    x.value = r.text;
+    t.defaultValue = r.startMs === null ? "" : U.formatTime(r.startMs, 3);
+    x.defaultValue = r.text;
     box.addEventListener("keydown", e => {
       e.stopPropagation();
+      if (e.isComposing || e.keyCode === 229) return;
       if (e.key === "Escape") { e.preventDefault(); endEdit(false); }
       else if (e.key === "Enter" && e.shiftKey && e.target === x) { e.preventDefault(); endEdit(true, x.selectionStart); }
       else if (e.key === "Enter") { e.preventDefault(); endEdit(true); }
@@ -378,7 +379,7 @@
     S.justInserted = -1;
     let ms = r.startMs;
     if (timeStr === "") ms = null;
-    else {
+    else if (timeStr !== box.querySelector(".t").defaultValue) {
       const parsed = U.parseTimeInput(timeStr);
       if (parsed === null) { say(`时间“${timeStr}”无法识别，时间未修改`, true); }
       else ms = parsed;
@@ -506,6 +507,7 @@
   }
   function redo() {
     if (!S.session) return;
+    if (S.mode === "refine") exitMode();
     const ok = act(s => s.redo());
     if (!ok) { say("没有可重做的操作"); return; }
     followCursor();
@@ -852,6 +854,7 @@
     const restored = await offerRestore();
     if (!restored && S.snap) {
       // 用新音频的时长重建会话，撤销记录随之清空。
+      if (S.editing >= 0) endEdit(true);
       const sel = S.sel;
       newSession(S.snap.document);
       select(Math.max(0, sel));
@@ -860,7 +863,9 @@
   }
 
   async function openLyrics(file) {
-    if (S.snap && S.dirty) {
+    const editorChanged = Array.from($("list").querySelectorAll(".row-edit input"))
+      .some(input => input.value !== input.defaultValue);
+    if (S.snap && (S.dirty || editorChanged || S.refine?.temp != null)) {
       const ans = await ask({
         title: "替换当前歌词？",
         html: "<p>当前歌词有未导出的修改。载入新歌词会替换它们（自动保存的草稿也会被覆盖）。</p>",
@@ -1252,6 +1257,8 @@
   $("rowTools").addEventListener("click", e => {
     const op = e.target.closest("button")?.dataset.op;
     if (!op || !S.snap) return;
+    if (S.mode === "refine") exitMode();
+    if (S.editing >= 0 && op !== "edit") endEdit(true);
     ({
       edit: () => startEdit(), merge: () => mergeNext(), insert: () => insertAfter(), delete: deleteRows,
       exempt: toggleExempt, clear: clearTimes, tailLeft: () => moveTail(-1), tailRight: () => moveTail(1), untail: removeTail,

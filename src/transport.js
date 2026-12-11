@@ -20,7 +20,7 @@
     function positionAt(eventMs = performance.now()) {
       if (!anchor) return parkedMs;
       const elapsed = Math.max(0, heardContextTime(eventMs) - anchor.contextTime);
-      return clamp(anchor.positionMs + elapsed * rate * 1000);
+      return Math.min(anchor.endMs, anchor.positionMs + elapsed * rate * 1000);
     }
 
     function release() {
@@ -33,18 +33,20 @@
       anchor = null;
     }
 
-    function startAt(ms) {
+    // Both decks can share one AudioContext start time. Buffer positions are in song milliseconds.
+    function startAt(ms, at = context.currentTime, endMs = durationMs) {
+      if (![ms, at, endMs].every(Number.isFinite) || at < 0) throw new RangeError("Invalid playback range");
       release();
-      parkedMs = ms;
-      if (ms >= durationMs) return;
+      parkedMs = clamp(ms);
+      endMs = clamp(endMs);
+      if (parkedMs >= endMs) return;
       const node = context.createBufferSource();
       node.buffer = buffer;
       node.playbackRate.value = rate;
       node.connect(context.destination);
-      const at = context.currentTime;
-      node.start(at, ms / 1000);
+      node.start(at, parkedMs / 1000, (endMs - parkedMs) / 1000);
       source = node;
-      anchor = {contextTime: at, positionMs: ms};
+      anchor = {contextTime: at, positionMs: parkedMs, endMs};
       node.onended = () => {
         node.disconnect();
         if (source === node) source = null;
@@ -53,7 +55,7 @@
     }
 
     function isPlaying() {
-      return anchor !== null && positionAt() < durationMs;
+      return anchor !== null && positionAt() < anchor.endMs;
     }
 
     function play() {
@@ -84,7 +86,7 @@
       if (resume) startAt(parkedMs);
     }
 
-    return Object.freeze({play, pause, seek, setRate, isPlaying, positionAt, durationMs,
+    return Object.freeze({play, startAt, pause, seek, setRate, isPlaying, positionAt, durationMs,
       get rate() { return rate; }});
   }
 
