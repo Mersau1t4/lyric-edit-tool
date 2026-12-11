@@ -41,12 +41,6 @@
     return m ? Number(m[1]) * 1000 + frac(m[2]) : null;
   }
 
-  /** 平移量：-200、−200、+150、200ms。失败返回 null。 */
-  function parseShift(str) {
-    const s = String(str).trim().replace(/[−–—－]/g, "-").replace(/＋/g, "+").replace(/\s*(ms|毫秒)$/i, "");
-    return /^[+-]?\d+$/.test(s) ? parseInt(s, 10) : null;
-  }
-
   const CONFLICT_TEXT = {
     "line-order": "开唱早于上一句",
     "overlap": "上一句唱完晚于本句开唱",
@@ -89,5 +83,5 @@
     return out;
   }
 
-  globalThis.PageUtil = Object.freeze({decodeBytes, formatTime, parseTimeInput, parseShift, conflictText, warningText, compactLines, joinText, boundaries});
+  globalThis.PageUtil = Object.freeze({decodeBytes, formatTime, parseTimeInput, conflictText, warningText, compactLines, joinText, boundaries});
 })();

@@ -1,5 +1,5 @@
 /*
- * 主流程：载入、无需打点、打点、拖音、精修、批量调整、冲突、拆句、导出、草稿恢复。
+ * 主流程：载入、无需打点、打点、拖音、精修、冲突、拆句、导出、草稿恢复。
  * 打点部分要真实播放音频，整段约 40 秒。
  */
 "use strict";
@@ -68,23 +68,6 @@ test("主流程", {timeout: 180000}, async t => {
     check("D 连续微调一次撤销恢复", (await rows())[2].s === before);
     await page.keyboard.press("Control+y");
     await page.keyboard.press("Escape");
-
-    // E. 批量调整
-    await page.click('.row[data-i="8"]'); await ev(() => __lyricTimer.hub.pause());
-    await page.selectOption("#shiftRange", "toEnd");
-    await page.fill("#shiftInput", "−200");
-    await page.click("#shiftBtn"); await clickBtn("移动");
-    await page.waitForTimeout(100);
-    const refused = await ev(() => document.getElementById("dialog").open && document.querySelector("#dialog h3").textContent);
-    check("E 会造成冲突的平移被拒绝并说明", refused === "没有移动", String(refused));
-    if (refused) await clickBtn("确定");
-    const b8 = (await rows()).map(x => x.s);
-    await page.fill("#shiftInput", "+100");
-    await page.click("#shiftBtn"); await clickBtn("移动");
-    const a8 = (await rows()).map(x => x.s);
-    check("E 从本句到结尾 +100，前面不变", a8[8] === b8[8] + 100 && a8[10] === b8[10] + 100 && a8[9] === null && a8[7] === b8[7]);
-    await page.keyboard.press("Control+z");
-    check("E 一次撤销恢复", JSON.stringify((await rows()).map(x => x.s)) === JSON.stringify(b8));
 
     // F. 冲突
     await page.click('.row[data-i="10"]'); await ev(() => __lyricTimer.hub.pause());

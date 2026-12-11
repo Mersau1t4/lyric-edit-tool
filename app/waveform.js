@@ -1,6 +1,7 @@
 /*
  * 波形时间轴：时间刻度、波形、底部歌词轨、标记、循环范围和播放头。
  * 滚轮缩放，Shift+滚轮或横向滑动平移；单击空白处定位，拖动空白处平移，拖动标记修改时间。
+ * 红色播放线可以拖动：拖动中只预览位置，松手才跳转；拖到边缘时视图自动滚动。
  * 歌词轨把每句画成一块：普通行从开唱到下一句开唱，拖音行到唱完，尾段另色。
  * 块的边缘就是标记，拖边缘即改时间；单击块选中试听，拖块身平移视图，按住 Alt 拖块身整句移动。
  * 标记由页面提供：[{index, point: "start"|"tail"|"end", ms, label, state}]
@@ -225,6 +226,7 @@
     }
 
     draw() {
+      this._edgeScroll();
       if (this.dirty) { this._drawBg(); this.dirty = false; }
       const ctx = this.fg.getContext("2d"), W = this.width, H = this.height;
       ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
@@ -272,15 +274,40 @@
         ctx.fillStyle = "#11141a"; ctx.fillText(label, x + 6, H - LANE - 18);
       }
 
-      const px = this.x(this.o.getPosition());
-      if (px >= 0 && px <= W) {
-        ctx.strokeStyle = "#ff5a5a"; ctx.lineWidth = 1.5;
+      const head = this.headPreview();
+      const px = this.x(head ?? this.o.getPosition());
+      if (px >= -6 && px <= W + 6) {
+        const color = head !== null ? "#ffcc33" : "#ff5a5a";
+        ctx.strokeStyle = color; ctx.lineWidth = head !== null ? 2 : 1.5;
         ctx.beginPath(); ctx.moveTo(px, 0); ctx.lineTo(px, H); ctx.stroke();
+        // 顶部的把手：在时间刻度里按住就能拖。
+        ctx.fillStyle = color;
+        ctx.beginPath(); ctx.moveTo(px - 6, 0); ctx.lineTo(px + 6, 0); ctx.lineTo(px + 6, 8); ctx.lineTo(px, 14); ctx.lineTo(px - 6, 8); ctx.closePath(); ctx.fill();
+        if (head !== null) {
+          ctx.font = "11px system-ui, sans-serif"; ctx.textBaseline = "top";
+          const label = fmt(head), w = ctx.measureText(label).width + 8;
+          const bx = px + 8 + w > W ? px - 8 - w : px + 8;
+          ctx.fillStyle = "#ffcc33"; ctx.fillRect(bx, 2, w, 16);
+          ctx.fillStyle = "#11141a"; ctx.fillText(label, bx + 4, 4);
+        }
       }
     }
 
     /** 拖动中的标记（供页面显示预览）。 */
     dragPreview() { return this.drag && this.drag.kind === "marker" && this.drag.moved ? {index: this.drag.m.index, point: this.drag.m.point, ms: this.drag.ms} : null; }
+    _headTo(px) { this.drag.ms = Math.round(clamp(this.at(clamp(px, 0, this.width)), 0, this.duration)); }
+    /** 拖动播放线到边缘时，每帧滚动视图，越靠外滚得越快。 */
+    _edgeScroll() {
+      const d = this.drag;
+      if (!d || d.kind !== "head" || !d.moved || d.lastX === undefined) return;
+      const edge = 24, W = this.width;
+      const over = d.lastX < edge ? d.lastX - edge : d.lastX > W - edge ? d.lastX - (W - edge) : 0;
+      if (!over) return;
+      this.panBy(clamp(over, -60, 60) * 0.5);
+      this._headTo(d.lastX);
+    }
+    /** 拖动播放线时预览的位置；没有拖动时为 null。 */
+    headPreview() { return this.drag && this.drag.kind === "head" ? this.drag.ms : null; }
     /** 整句移动中的行和位移（供页面显示预览）。 */
     movePreview() { return this.drag && this.drag.kind === "move" && this.drag.moved ? {indices: [...this.drag.indices], delta: this.drag.delta} : null; }
 
@@ -292,6 +319,16 @@
         if (d < bestD) { best = m; bestD = d; }
       }
       return best;
+    }
+
+    /** 是否按在播放线上：时间刻度里的把手总能按到；其他地方要比最近的标记更近，重合时让给标记。 */
+    _headHit(px, py) {
+      if (!this.duration) return false;
+      const d = Math.abs(this.x(this.o.getPosition()) - px);
+      if (d > (py < TOP ? 8 : 5)) return false;
+      if (py < TOP) return true;
+      const m = this._hit(px);
+      return !m || d < Math.abs(this.x(m.ms) - px);
     }
 
     /** 歌词轨上 (px, py) 处的块；重叠时取画在最上面的。 */
@@ -321,6 +358,10 @@
             return;
           }
         }
+        if (this._headHit(e.offsetX, e.offsetY)) {
+          this.drag = {kind: "head", x0: e.offsetX, ms: Math.round(this.o.getPosition()), moved: false};
+          return;
+        }
         const hit = this._hit(e.offsetX);
         const block = hit ? null : this.blockAt(e.offsetX, e.offsetY);
         if (hit) {
@@ -333,12 +374,15 @@
       el.addEventListener("pointermove", e => {
         if (!this.drag) {
           const b = this.blockAt(e.offsetX, e.offsetY);
-          el.style.cursor = e.altKey && b ? "move" : this._hit(e.offsetX) ? "ew-resize" : b ? "pointer" : "crosshair";
+          el.style.cursor = this._headHit(e.offsetX, e.offsetY) ? "col-resize" : e.altKey && b ? "move" : this._hit(e.offsetX) ? "ew-resize" : b ? "pointer" : "crosshair";
           return;
         }
         if (Math.abs(e.offsetX - this.drag.x0) > 3) this.drag.moved = true;
         if (!this.drag.moved) return;
-        if (this.drag.kind === "move") {
+        if (this.drag.kind === "head") {
+          this.drag.lastX = e.offsetX;
+          this._headTo(e.offsetX);
+        } else if (this.drag.kind === "move") {
           const want = Math.round((e.offsetX - this.drag.x0) * this.msPerPx);
           const r = this.o.clampMove([...this.drag.indices], want);
           this.drag.delta = r.delta; this.drag.blocked = r.blocked;
@@ -353,7 +397,9 @@
         const d = this.drag;
         this.drag = null;
         if (!d) return;
-        if (d.kind === "move") {
+        if (d.kind === "head") {
+          if (d.moved) this.o.onSeek(d.ms);
+        } else if (d.kind === "move") {
           if (d.moved && d.delta) this.o.onMove([...d.indices], d.delta);
           else if (!d.moved) this.o.onRowClick?.(d.block.index, e);
         } else if (d.kind === "marker" && d.moved && d.ms !== d.m.ms) this.o.onDrop(d.m, d.ms);

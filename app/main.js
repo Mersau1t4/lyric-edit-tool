@@ -667,7 +667,7 @@
     render();
   }
 
-  // ---------- 批量调整 ----------
+  // ---------- 整句移动 ----------
   const conflictKey = c => c.line + ":" + c.code;
   const hasTimes = r => !r.exempt && (r.startMs !== null || r.tail?.startMs != null || r.tail?.endMs != null);
 
@@ -703,37 +703,6 @@
   }
 
   const signed = d => `${d > 0 ? "+" : "−"}${Math.abs(d)}`;
-
-  async function applyShift() {
-    if (!S.session || S.sel < 0) { say("先选中一行", true); return; }
-    const delta = U.parseShift($("shiftInput").value);
-    if (delta === null || delta === 0) { say("请输入要移动的毫秒数，例如 −200", true); return; }
-    const kind = $("shiftRange").value;
-    const n = rows().length;
-    let idx;
-    if (kind === "all") idx = [...Array(n).keys()];
-    else if (kind === "toEnd") idx = [...Array(n - S.sel).keys()].map(k => k + S.sel);
-    else if (kind === "multi") idx = selectedIndices();
-    else idx = [S.sel];
-    const moving = idx.filter(i => hasTimes(rows()[i]));
-    if (!moving.length) { say("所选范围内没有带时间的行", true); return; }
-    const lines = U.compactLines(moving.map(i => i + 1));
-    const sign = delta > 0 ? "+" : "−";
-    const answer = await ask({
-      title: "批量调整",
-      html: `<p>将第 <b>${lines}</b> 行（共 ${moving.length} 行）移动 <b>${sign}${Math.abs(delta)}</b> 毫秒。</p>
-        <p class="muted small">同一句的开唱、尾字开唱、唱完一起移动；无需打点和没有时间的行不受影响。提交后可一次撤销。</p>`,
-      buttons: [{label: "取消", value: "no"}, {label: "移动", value: "ok", kind: "primary"}],
-    });
-    if (answer !== "ok") return;
-    document.activeElement?.blur();
-    const fresh = doShift(moving, delta, `第 ${lines} 行已移动 ${sign}${Math.abs(delta)} 毫秒`);
-    if (!fresh.length) return;
-    await ask({
-      title: "没有移动",
-      html: `<p>这样移动会产生下列问题，已取消：</p><ul>${fresh.map(c => `<li>第 ${c.line} 行：${U.conflictText(c.code)}</li>`).join("")}</ul>`,
-    });
-  }
 
   // ---------- 导出 ----------
   async function exportFlow() {
@@ -1056,7 +1025,8 @@
 
   // ---------- 每帧刷新 ----------
   function frame() {
-    const pos = hub.position();
+    // 拖播放线时，时钟、字幕预览和列表高亮都显示拖到的位置。
+    const pos = wave.headPreview() ?? hub.position();
     $("posText").textContent = U.formatTime(pos, 3);
     const playing = hub.isPlaying() || !!hub.loop;
     $("playBtn").textContent = playing ? "❚❚" : "▶";
@@ -1205,6 +1175,7 @@
         ${row(["拖竖线", "拖块边缘"], "改开唱、尾字开唱或唱完，拖动中列表和预览实时变化，松手记为一步撤销")}
         ${row(["单击歌词块"], "选中并试听")}${row(["双击歌词块"], "精修这句开唱")}${row(["Alt+拖块身"], "整句移动（多选时选中的行一起移动），碰到相邻句停住")}${row(["拖块身", "拖空白"], "平移视图")}
         ${row(["滚轮"], "缩放（Shift 平移）")}${row(["单击空白"], "定位")}
+        ${row(["拖红色播放线"], "拖动中只预览，松手跳转；顶部三角把手总能抓到，拖到边缘视图自动滚动")}
         <tr><td colspan="2"><b>编辑框</b></td></tr>
         ${row(["Enter"], "保存")}${row(["Shift+Enter"], "在光标处拆句")}${row(["Esc"], "取消")}
       </table>`,
@@ -1283,8 +1254,6 @@
   $("redoBtn").onclick = redo;
   $("exportBtn").onclick = exportFlow;
   $("helpBtn").onclick = showHelp;
-  $("shiftBtn").onclick = applyShift;
-  $("shiftInput").addEventListener("keydown", e => { if (e.key === "Enter") { e.preventDefault(); e.target.blur(); applyShift(); } });
 
   const cycle = (lines, label) => {
     if (!lines.length) return;

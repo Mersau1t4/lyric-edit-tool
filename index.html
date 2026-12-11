@@ -85,22 +85,6 @@
     </section>
 
     <section class="panel">
-      <div class="panel-head"><h2>批量调整</h2></div>
-      <div class="form">
-        <label class="field">范围
-          <select id="shiftRange">
-            <option value="line">本句</option>
-            <option value="multi">选中多句</option>
-            <option value="toEnd">从本句到结尾</option>
-            <option value="all">全曲</option>
-          </select>
-        </label>
-        <label class="field">移动 <input id="shiftInput" type="text" inputmode="numeric" placeholder="−200" size="7"> 毫秒</label>
-        <button id="shiftBtn" type="button">应用</button>
-      </div>
-    </section>
-
-    <section class="panel">
       <div class="panel-head"><h2>精修</h2></div>
       <div class="form">
         <label class="field"><input id="clickOn" type="checkbox" checked> 标记处提示音</label>
@@ -131,7 +115,7 @@
     <button id="zoomOut" type="button" title="缩小">－</button>
     <button id="zoomIn" type="button" title="放大">＋</button>
     <button id="zoomFit" type="button">全曲</button>
-    <span class="muted small">滚轮缩放 · Shift+滚轮平移 · 拖动竖线或歌词块边缘改时间 · 单击歌词块试听、双击精修 · Alt+拖歌词块整句移动 · 单击空白处定位</span>
+    <span class="muted small">滚轮缩放 · Shift+滚轮平移 · 拖动竖线或歌词块边缘改时间 · 单击歌词块试听、双击精修 · Alt+拖歌词块整句移动 · 拖红色播放线或单击空白处定位</span>
   </div>
   <div id="wave" class="wave"><canvas class="wf-bg"></canvas><canvas class="wf-fg"></canvas></div>
 </section>
