@@ -1,0 +1,12 @@
+{
+  "name": "lyric-edit-tool",
+  "private": true,
+  "description": "歌词校时器。页面直接打开 index.html 即可使用；这里的依赖只用于开发测试。",
+  "scripts": {
+    "test": "node --test",
+    "test:e2e": "node --test --test-concurrency=1 \"e2e/*.spec.cjs\""
+  },
+  "devDependencies": {
+    "playwright": "^1.63.0"
+  }
+}
