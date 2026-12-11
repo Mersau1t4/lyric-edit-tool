@@ -1,0 +1,155 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>歌词校时器</title>
+<link rel="stylesheet" href="./app/style.css">
+</head>
+<body>
+<header class="top">
+  <strong class="brand">歌词校时器</strong>
+  <button id="openAudio" type="button">打开音频</button>
+  <button id="openLyrics" type="button">打开歌词</button>
+  <span id="fileInfo" class="muted file-info"></span>
+  <span class="spacer"></span>
+  <button id="pendingBtn" type="button" class="count-btn warn" hidden title="跳到下一处待打点">待打点 <b>0</b></button>
+  <button id="conflictBtn" type="button" class="count-btn danger" hidden title="跳到下一处顺序冲突">冲突 <b>0</b></button>
+  <button id="undoBtn" type="button" title="Ctrl+Z">撤销</button>
+  <button id="redoBtn" type="button" title="Ctrl+Y">重做</button>
+  <button id="exportBtn" type="button" class="primary">导出 LRC</button>
+  <button id="helpBtn" type="button" title="?">快捷键</button>
+  <input id="audioInput" type="file" accept="audio/*,.mp3,.wav,.flac,.m4a,.aac,.ogg,.opus" hidden>
+  <input id="lyricsInput" type="file" accept=".lrc,.txt,text/plain" hidden>
+  <input id="vocalInput" type="file" accept="audio/*,.mp3,.wav,.flac,.m4a,.aac,.ogg,.opus" hidden>
+</header>
+
+<section class="transport">
+  <button id="playBtn" type="button" class="play" title="空格">▶</button>
+  <span class="clock"><b id="posText">00:00.000</b><span class="muted"> / </span><span id="durText" class="muted">00:00.000</span></span>
+  <label class="field">速度
+    <select id="rateSel">
+      <option value="1">1×</option>
+      <option value="0.75">0.75×</option>
+      <option value="0.5">0.5×</option>
+    </select>
+  </label>
+  <span id="modeBadge" class="mode" data-mode="browse">浏览</span>
+  <button id="tapBtn" type="button" title="T">打点</button>
+  <button id="sustainBtn" type="button" title="Y">拖音模式</button>
+  <span class="spacer"></span>
+  <label class="field" title="打点时从听到的位置中扣除的反应和设备延迟">打点补偿
+    <input id="compInput" type="number" step="1" min="-500" max="1000" value="0"> 毫秒
+  </label>
+  <button id="calibBtn" type="button">校准</button>
+</section>
+
+<main class="workspace">
+  <section class="panel lyrics">
+    <div class="panel-head">
+      <h2>歌词</h2>
+      <span id="lyricsCount" class="muted"></span>
+      <span class="spacer"></span>
+      <div class="row-tools" id="rowTools">
+        <button type="button" data-op="edit" title="F2">编辑</button>
+        <button type="button" data-op="merge">合并下句</button>
+        <button type="button" data-op="insert">插入行</button>
+        <button type="button" data-op="delete">删除</button>
+        <button type="button" data-op="exempt">无需打点</button>
+        <button type="button" data-op="clear">清除时间</button>
+        <span class="tail-tools">
+          <button type="button" data-op="tailLeft" title="Alt+←">尾段 ◀</button>
+          <button type="button" data-op="tailRight" title="Alt+→">▶</button>
+          <button type="button" data-op="untail">取消拖音</button>
+        </span>
+      </div>
+    </div>
+    <div id="list" class="list"></div>
+    <div id="emptyHint" class="empty">
+      <p><b>把音频和歌词拖进窗口</b>，或用左上角按钮打开。</p>
+      <p class="muted">歌词可以是 LRC，也可以是没有时间的纯文本（整首标为待打点）。<br>音频只在本机解码播放，不会上传。上次未导出的进度会在载入同一音频后提示恢复。</p>
+    </div>
+  </section>
+
+  <aside class="side">
+    <section class="panel">
+      <div class="panel-head">
+        <h2>字幕预览</h2>
+        <span class="spacer"></span>
+        <label class="field"><input type="radio" name="pv" value="cut"> 硬切</label>
+        <label class="field"><input type="radio" name="pv" value="fade" checked> 淡入
+          <input id="fadeMs" type="number" min="0" max="2000" step="10" value="200"> 毫秒</label>
+      </div>
+      <div class="screen"><div id="subtitle" class="subtitle"></div></div>
+      <div id="nextLine" class="next-line"></div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-head"><h2>批量调整</h2></div>
+      <div class="form">
+        <label class="field">范围
+          <select id="shiftRange">
+            <option value="line">本句</option>
+            <option value="multi">选中多句</option>
+            <option value="toEnd">从本句到结尾</option>
+            <option value="all">全曲</option>
+          </select>
+        </label>
+        <label class="field">移动 <input id="shiftInput" type="text" inputmode="numeric" placeholder="−200" size="7"> 毫秒</label>
+        <button id="shiftBtn" type="button">应用</button>
+      </div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-head"><h2>精修</h2></div>
+      <div class="form">
+        <label class="field"><input id="clickOn" type="checkbox" checked> 标记处提示音</label>
+        <span class="muted small">双击歌词或波形标记进入；循环播放标记前 1 秒至后 2 秒（唱完点为前 2 秒至后 1 秒）。</span>
+      </div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-head"><h2>人声轨（可选）</h2></div>
+      <div class="form">
+        <button id="vocalBtn" type="button">载入人声轨</button>
+        <span id="vocalName" class="muted"></span>
+        <button id="vocalRemove" type="button" hidden>移除</button>
+      </div>
+      <div class="form" id="vocalControls" hidden>
+        <label class="field">试听 混音 <input id="balance" type="range" min="0" max="100" value="50"> 人声</label>
+        <label class="field">偏移 <input id="vocalOffset" type="number" step="1" value="0"> 毫秒</label>
+        <label class="field">波形
+          <select id="wfSource"><option value="mix">混音</option><option value="vocal">人声</option></select>
+        </label>
+      </div>
+    </section>
+  </aside>
+</main>
+
+<section class="timeline">
+  <div class="timeline-head">
+    <button id="zoomOut" type="button" title="缩小">－</button>
+    <button id="zoomIn" type="button" title="放大">＋</button>
+    <button id="zoomFit" type="button">全曲</button>
+    <span class="muted small">滚轮缩放 · Shift+滚轮平移 · 拖动标记改时间 · 单击定位</span>
+  </div>
+  <div id="wave" class="wave"><canvas class="wf-bg"></canvas><canvas class="wf-fg"></canvas></div>
+</section>
+
+<footer class="status">
+  <span id="hint" class="hint"></span>
+  <span id="message" class="message" aria-live="polite"></span>
+</footer>
+
+<dialog id="dialog"><form method="dialog" id="dialogForm"></form></dialog>
+<div id="dropOverlay" class="drop-overlay" hidden>松开以载入</div>
+
+<script src="./src/lrc.js"></script>
+<script src="./src/editor.js"></script>
+<script src="./src/transport.js"></script>
+<script src="./app/util.js"></script>
+<script src="./app/audio.js"></script>
+<script src="./app/waveform.js"></script>
+<script src="./app/main.js"></script>
+</body>
+</html>

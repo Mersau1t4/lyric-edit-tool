@@ -1,0 +1,1252 @@
+/*
+ * 页面主逻辑。编辑与导出全部通过 src/editor.js 的会话接口完成；
+ * 页面只负责选中、模式、快捷键、播放调度、波形和预览。
+ */
+(() => {
+  "use strict";
+  const U = PageUtil;
+  const $ = id => document.getElementById(id);
+  const hub = new AudioHub();
+  const PREROLL_LISTEN = 1000;  // 单击试听：从开唱前 1 秒
+  const PREROLL_TAP = 3000;     // 打点模式：从起始句前 3 秒
+  const NUDGE_IDLE = 300;       // 精修：停手 0.3 秒后提交并重播
+  const DRAFT_KEY = "lyric-timer:draft:v1";
+  const SETTINGS_KEY = "lyric-timer:settings:v1";
+  const POINT_NAME = {start: "开唱", tail: "尾字开唱", end: "唱完"};
+
+  const S = {
+    session: null,
+    snap: null,          // session.snapshot()
+    issues: {pending: [], conflicts: []},
+    conflictLines: new Map(), // 行号 → [code]
+    markers: [],
+    lyricsName: "",
+    sel: -1,
+    multi: new Set(),
+    mode: "browse",      // browse | tap | sustain | refine
+    refine: null,        // {index, point, temp, timer}
+    editing: -1,
+    justInserted: -1,
+    dirty: false,
+    playingRow: -1,
+    settings: {comp: 0, preview: "fade", fadeMs: 200, clickOn: true},
+  };
+
+  // ---------- 设置 ----------
+  try { Object.assign(S.settings, JSON.parse(localStorage.getItem(SETTINGS_KEY) || "{}")); } catch { /* 忽略损坏的设置 */ }
+  const saveSettings = () => { try { localStorage.setItem(SETTINGS_KEY, JSON.stringify(S.settings)); } catch { /* 存储不可用 */ } };
+
+  // ---------- 提示 ----------
+  let msgTimer = 0;
+  function say(text, err = false) {
+    const m = $("message");
+    m.textContent = text;
+    m.classList.toggle("err", err);
+    clearTimeout(msgTimer);
+    msgTimer = setTimeout(() => { m.textContent = ""; }, 5000);
+  }
+
+  // ---------- 对话框 ----------
+  function ask({title, html = "", buttons = [{label: "确定", value: "ok", kind: "primary"}], onOpen}) {
+    const dlg = $("dialog"), form = $("dialogForm");
+    form.innerHTML = `<h3></h3><div class="body"></div><div class="actions"></div>`;
+    form.querySelector("h3").textContent = title;
+    const body = form.querySelector(".body");
+    if (typeof html === "string") body.innerHTML = html; else body.append(html);
+    const actions = form.querySelector(".actions");
+    for (const b of buttons) {
+      const el = document.createElement("button");
+      el.value = b.value; el.textContent = b.label;
+      if (b.kind) el.className = b.kind;
+      actions.append(el);
+    }
+    return new Promise(resolve => {
+      dlg.returnValue = "";
+      dlg.addEventListener("close", () => resolve(dlg.returnValue || null), {once: true});
+      dlg.showModal();
+      const primary = actions.querySelector(".primary") || actions.lastElementChild;
+      primary?.focus();
+      onOpen?.(dlg, body);
+    });
+  }
+  const esc = s => String(s).replace(/[&<>"]/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;"}[c]));
+
+  // ---------- 会话与状态 ----------
+  const rows = () => (S.snap ? S.snap.document.rows : []);
+
+  function newSession(document) {
+    S.session = LyricEditor.create(document, {durationMs: hub.duration || Infinity});
+    S.mode = "browse";
+    S.refine = null;
+    S.sel = rows().length ? 0 : -1;
+    refresh();
+    S.sel = rows().length ? 0 : -1;
+    S.multi.clear();
+    render();
+  }
+
+  function refresh() {
+    if (!S.session) { S.snap = null; S.issues = {pending: [], conflicts: []}; S.conflictLines.clear(); S.markers = []; return; }
+    S.snap = S.session.snapshot();
+    S.issues = S.session.inspect();
+    S.conflictLines = new Map();
+    for (const c of S.issues.conflicts) {
+      if (!S.conflictLines.has(c.line)) S.conflictLines.set(c.line, []);
+      S.conflictLines.get(c.line).push(c.code);
+    }
+    const n = rows().length;
+    if (S.sel >= n) S.sel = n - 1;
+    if (S.sel < 0 && n) S.sel = 0;
+    for (const i of [...S.multi]) if (i >= n) S.multi.delete(i);
+    buildMarkers();
+  }
+
+  /** 修改文档的统一入口：执行、刷新、重绘、自动保存。 */
+  function act(fn, message) {
+    if (!S.session) return undefined;
+    const result = fn(S.session);
+    refresh();
+    S.dirty = true;
+    render();
+    scheduleDraftSave();
+    if (message) say(typeof message === "function" ? message(result) : message);
+    return result;
+  }
+
+  /** 修改某个点的时间（一步撤销）。 */
+  function setPoint(i, point, ms, message) {
+    act(s => s.edit(d => {
+      const r = d.document.rows[i];
+      if (point === "start") r.startMs = ms;
+      else if (r.tail) r.tail[point === "tail" ? "startMs" : "endMs"] = ms;
+    }), message || `第 ${i + 1} 行${POINT_NAME[point]} ${U.formatTime(ms)}`);
+  }
+
+  function pointTime(row, point) {
+    if (!row) return null;
+    if (point === "start") return row.startMs;
+    if (!row.tail) return null;
+    return point === "tail" ? row.tail.startMs : row.tail.endMs;
+  }
+
+  function buildMarkers() {
+    const out = [];
+    rows().forEach((r, i) => {
+      if (r.exempt) return;
+      const line = i + 1;
+      const state = i === S.sel ? "selected" : S.conflictLines.has(line) ? "conflict" : S.multi.has(i) ? "multi" : "";
+      if (r.startMs !== null) out.push({index: i, point: "start", ms: r.startMs, label: r.text || "（空行）", state});
+      if (r.tail?.startMs != null) out.push({index: i, point: "tail", ms: r.tail.startMs, state});
+      if (r.tail?.endMs != null) out.push({index: i, point: "end", ms: r.tail.endMs, state});
+    });
+    S.markers = out;
+  }
+
+  /** 精修中尚未提交的时间，叠加到标记上显示。 */
+  function liveMarkers() {
+    const rf = S.refine;
+    if (!rf || rf.temp === null) return S.markers;
+    return S.markers.map(m => (m.index === rf.index && m.point === rf.point ? {...m, ms: rf.temp} : m));
+  }
+
+  function prevStart(i) {
+    const rs = rows();
+    for (let j = i - 1; j >= 0; j--) if (!rs[j].exempt && rs[j].startMs !== null) return rs[j].startMs;
+    return null;
+  }
+
+  // ---------- 选中 ----------
+  function select(i, {additive = false, range = false, scroll = true} = {}) {
+    const n = rows().length;
+    if (!n) return;
+    i = Math.max(0, Math.min(n - 1, i));
+    if (range && S.sel >= 0) {
+      S.multi = new Set();
+      for (let k = Math.min(S.sel, i); k <= Math.max(S.sel, i); k++) S.multi.add(k);
+    } else if (additive) {
+      if (!S.multi.size && S.sel >= 0) S.multi.add(S.sel);
+      if (S.multi.has(i) && S.multi.size > 1) S.multi.delete(i); else S.multi.add(i);
+    } else {
+      S.multi.clear();
+    }
+    S.sel = i;
+    buildMarkers();
+    paintSelection();
+    renderTools();
+    if (scroll) scrollToRow(i);
+  }
+
+  /** 只更新选中样式，不重建列表（重建会打断双击）。 */
+  function paintSelection() {
+    for (const el of $("list").children) {
+      const i = Number(el.dataset.i);
+      el.classList.toggle("sel", i === S.sel);
+      el.classList.toggle("multi", S.multi.size > 1 && S.multi.has(i));
+    }
+  }
+
+  function selectedIndices() {
+    if (S.multi.size > 1) return [...S.multi].sort((a, b) => a - b);
+    return S.sel >= 0 ? [S.sel] : [];
+  }
+
+  function scrollToRow(i) {
+    const el = $("list").querySelector(`.row[data-i="${i}"]`);
+    el?.scrollIntoView({block: "nearest"});
+  }
+
+  /** 选中某行并把波形移到那里。 */
+  function jumpTo(i, point = "start") {
+    select(i);
+    const t = pointTime(rows()[i], point) ?? prevStart(i);
+    if (t !== null && t !== undefined) wave.reveal(t, 0.3);
+  }
+
+  // ---------- 渲染 ----------
+  function render() {
+    renderList();
+    renderTools();
+    renderCounts();
+    renderMode();
+    $("fileInfo").textContent = [hub.main && `音频：${hub.main.name}`, S.lyricsName && `歌词：${S.lyricsName}`].filter(Boolean).join("　");
+  }
+
+  function renderCounts() {
+    const p = S.issues.pending.length, c = S.issues.conflicts.length ? new Set(S.issues.conflicts.map(x => x.line)).size : 0;
+    $("pendingBtn").hidden = !p;
+    $("pendingBtn").querySelector("b").textContent = p;
+    $("conflictBtn").hidden = !c;
+    $("conflictBtn").querySelector("b").textContent = c;
+    const n = rows().length;
+    $("lyricsCount").textContent = n ? `${n} 行` : "";
+  }
+
+  function renderTools() {
+    const has = S.sel >= 0 && !!S.snap;
+    const row = has ? rows()[S.sel] : null;
+    for (const b of $("rowTools").querySelectorAll("button")) {
+      const op = b.dataset.op;
+      let ok = has;
+      if (op === "merge") ok = has && S.sel < rows().length - 1;
+      if (["tailLeft", "tailRight", "untail"].includes(op)) ok = has && !!row.tail;
+      b.disabled = !ok;
+    }
+    const exemptBtn = $("rowTools").querySelector('[data-op="exempt"]');
+    exemptBtn.textContent = has && selectedIndices().every(i => rows()[i].exempt) ? "恢复打点" : "无需打点";
+    $("exportBtn").disabled = !S.snap;
+  }
+
+  const MODE_TEXT = {browse: "浏览", tap: "打点", sustain: "拖音模式", refine: "精修"};
+  const MODE_HINT = {
+    browse: "空格 播放/暂停 · 单击 试听 · 双击 精修 · ↑↓ 选行 · ←→ 快退/快进 · T 打点 · Y 拖音模式 · F2 编辑 · ? 全部快捷键",
+    tap: "空格 打点 · ↓ 跳过本句 · Backspace 撤销 · Enter 播放/暂停 · Esc 退出",
+    sustain: "空格 依次打 开唱→尾字开唱→唱完 · → 跳过本句尾部 · ↓ 跳过本句 · Backspace 撤销 · Enter 播放/暂停 · Esc 退出",
+    refine: "←→ 移动 10 毫秒 · Shift+←→ 50 毫秒 · Tab 切换开唱/尾字/唱完 · ↑↓ 上下句 · 空格 暂停/继续 · Esc 退出",
+  };
+  function renderMode() {
+    const b = $("modeBadge");
+    b.dataset.mode = S.mode;
+    let text = MODE_TEXT[S.mode];
+    if (S.mode === "refine" && S.refine) text += ` · 第 ${S.refine.index + 1} 行${POINT_NAME[S.refine.point]}`;
+    b.textContent = text;
+    $("hint").textContent = MODE_HINT[S.mode];
+    $("tapBtn").textContent = S.mode === "tap" ? "退出打点" : "打点";
+    $("sustainBtn").textContent = S.mode === "sustain" ? "退出拖音模式" : "拖音模式";
+  }
+
+  function renderList() {
+    const list = $("list");
+    $("emptyHint").hidden = !!(S.snap && rows().length);
+    const frag = document.createDocumentFragment();
+    const cursor = S.snap && (S.mode === "tap" || S.mode === "sustain") ? S.snap.cursor : null;
+    const pending = new Set(S.issues.pending);
+    rows().forEach((r, i) => {
+      const line = i + 1;
+      const el = document.createElement("div");
+      el.className = "row";
+      el.dataset.i = i;
+      if (i === S.sel) el.classList.add("sel");
+      if (S.multi.has(i) && S.multi.size > 1) el.classList.add("multi");
+      if (r.exempt) el.classList.add("exempt");
+      if (S.conflictLines.has(line)) el.classList.add("conflict");
+      if (i === S.playingRow) el.classList.add("playing");
+
+      if (i === S.editing) {
+        el.innerHTML = `<span class="no">${line}</span>`;
+        el.append(buildEditor(r, i));
+        frag.append(el);
+        return;
+      }
+
+      const no = document.createElement("span"); no.className = "no"; no.textContent = line;
+      const time = document.createElement("span");
+      time.className = "time" + (r.startMs === null ? " none" : "");
+      time.textContent = r.exempt ? "" : U.formatTime(r.startMs);
+      const text = document.createElement("span"); text.className = "text";
+      if (!r.text) text.innerHTML = '<span class="empty-text">（空行）</span>';
+      else if (r.tail) {
+        text.innerHTML = `${esc(r.text.slice(0, r.tail.index))}<span class="split"></span><span class="tail">${esc(r.text.slice(r.tail.index))}</span>`;
+      } else text.textContent = r.text;
+      text.title = r.text;
+      const meta = document.createElement("span"); meta.className = "meta";
+      if (r.tail && !r.exempt) {
+        for (const p of ["tail", "end"]) {
+          const t = pointTime(r, p);
+          const chip = document.createElement("span");
+          chip.className = "pt" + (t === null ? " none" : "");
+          chip.dataset.point = p;
+          chip.textContent = `${p === "tail" ? "尾" : "止"} ${U.formatTime(t)}`;
+          chip.title = `${POINT_NAME[p]}（双击精修）`;
+          meta.append(chip);
+        }
+      }
+      const badge = (cls, txt, title) => { const b = document.createElement("span"); b.className = "badge " + cls; b.textContent = txt; if (title) b.title = title; meta.append(b); };
+      if (cursor && cursor.index === i) badge("cursor", "● " + POINT_NAME[cursor.point || "start"]);
+      if (r.exempt) badge("exempt", "无需打点");
+      else if (pending.has(line)) badge("pending", "待打点");
+      if (S.conflictLines.has(line)) badge("conflict", "冲突", S.conflictLines.get(line).map(U.conflictText).join("；"));
+      el.append(no, time, text, meta);
+      frag.append(el);
+    });
+    // 编辑中重绘时保留已输入的内容和光标。
+    const old = list.querySelector(".row-edit");
+    const kept = old && {t: old.querySelector(".t").value, x: old.querySelector(".x").value, pos: old.querySelector(".x").selectionStart, focus: document.activeElement?.className};
+    list.replaceChildren(frag);
+    const box = list.querySelector(".row-edit");
+    if (box) {
+      const x = box.querySelector(".x");
+      if (kept) { box.querySelector(".t").value = kept.t; x.value = kept.x; }
+      const target = kept && kept.focus === "t" ? box.querySelector(".t") : x;
+      target.focus();
+      const pos = kept && target === x ? kept.pos : target.value.length;
+      target.setSelectionRange(pos, pos);
+    }
+  }
+
+  // ---------- 行内编辑 ----------
+  function buildEditor(r, i) {
+    const box = document.createElement("div");
+    box.className = "row-edit";
+    box.innerHTML = `<input class="t" type="text" title="开唱时间，如 01:23.45；留空为待打点">
+      <input class="x" type="text" title="Enter 保存 · Shift+Enter 在光标处拆句 · Esc 取消">
+      <button type="button" data-a="split" title="Shift+Enter">在光标处拆句</button>
+      <button type="button" data-a="save" class="primary">保存</button>
+      <button type="button" data-a="cancel">取消</button>`;
+    const t = box.querySelector(".t"), x = box.querySelector(".x");
+    t.value = r.startMs === null ? "" : U.formatTime(r.startMs);
+    x.value = r.text;
+    box.addEventListener("keydown", e => {
+      e.stopPropagation();
+      if (e.key === "Escape") { e.preventDefault(); endEdit(false); }
+      else if (e.key === "Enter" && e.shiftKey && e.target === x) { e.preventDefault(); endEdit(true, x.selectionStart); }
+      else if (e.key === "Enter") { e.preventDefault(); endEdit(true); }
+    });
+    box.addEventListener("click", e => {
+      e.stopPropagation();
+      const a = e.target.dataset?.a;
+      if (a === "save") endEdit(true);
+      else if (a === "cancel") endEdit(false);
+      else if (a === "split") endEdit(true, x.selectionStart);
+    });
+    box.addEventListener("dblclick", e => e.stopPropagation());
+    box.addEventListener("mousedown", e => e.stopPropagation());
+    return box;
+  }
+
+  function startEdit(i = S.sel) {
+    if (i < 0 || !S.snap) return;
+    if (S.mode !== "browse") exitMode();
+    S.editing = i;
+    renderList();
+  }
+
+  /** 结束编辑。splitAt 为文本框中的光标位置时，保存后在该处拆句。 */
+  function endEdit(save, splitAt) {
+    const i = S.editing;
+    if (i < 0) return;
+    const box = $("list").querySelector(".row-edit");
+    const timeStr = box.querySelector(".t").value.trim();
+    const text = box.querySelector(".x").value;
+    S.editing = -1;
+    const r = rows()[i];
+    if (!save) {
+      if (r && r.text === "" && r.startMs === null && S.justInserted === i) act(s => s.undo(), "已取消插入");
+      S.justInserted = -1;
+      renderList();
+      return;
+    }
+    S.justInserted = -1;
+    let ms = r.startMs;
+    if (timeStr === "") ms = null;
+    else {
+      const parsed = U.parseTimeInput(timeStr);
+      if (parsed === null) { say(`时间“${timeStr}”无法识别，时间未修改`, true); }
+      else ms = parsed;
+    }
+    if (ms !== null && hub.duration && ms > hub.duration) { say("时间超出音频长度，时间未修改", true); ms = r.startMs; }
+    const trimmed = text.trim();
+    if (trimmed !== r.text) act(s => s.setText(i, trimmed));
+    if (ms !== r.startMs) act(s => s.edit(d => { d.document.rows[i].startMs = ms; }));
+    if (splitAt !== undefined) {
+      // 文本框里的位置换算到去掉首尾空白后的文本。
+      const lead = text.length - text.trimStart().length;
+      splitRow(i, Math.max(0, Math.min(trimmed.length, splitAt - lead)));
+    } else {
+      say(`已保存第 ${i + 1} 行`);
+      renderList();
+    }
+  }
+
+  // ---------- 行操作（都是一步撤销） ----------
+  function adjustCursor(d, fn) {
+    if (d.cursor && d.cursor.index >= 0) d.cursor.index = fn(d.cursor.index);
+  }
+
+  function splitRow(i, pos) {
+    const r = rows()[i];
+    const a = r.text.slice(0, pos).trimEnd(), b = r.text.slice(pos).trimStart();
+    if (!a || !b) { say("光标在句首或句尾，无法拆句", true); renderList(); return; }
+    const bStart = r.text.length - b.length;
+    act(s => s.edit(d => {
+      const row = d.document.rows[i];
+      const nr = {text: b, startMs: null, tail: null, exempt: row.exempt};
+      if (row.tail) {
+        if (row.tail.index >= bStart) { nr.tail = {...row.tail, index: row.tail.index - bStart}; row.tail = null; }
+        else if (row.tail.index >= a.length) { nr.tail = {...row.tail, index: 0}; row.tail = null; }
+      }
+      row.text = a;
+      d.document.rows.splice(i + 1, 0, nr);
+      adjustCursor(d, c => (c > i ? c + 1 : c));
+    }), `已拆分第 ${i + 1} 行，第 ${i + 2} 行待打点`);
+    select(i + 1);
+  }
+
+  function mergeNext(i = S.sel) {
+    if (i < 0 || i >= rows().length - 1) return;
+    act(s => s.edit(d => {
+      const rs = d.document.rows, a = rs[i], b = rs[i + 1];
+      const joined = U.joinText(a.text, b.text);
+      const off = joined.length - b.text.length;
+      a.tail = b.tail ? {...b.tail, index: b.tail.index + off} : a.tail;
+      a.text = joined;
+      a.exempt = a.exempt && b.exempt;
+      rs.splice(i + 1, 1);
+      adjustCursor(d, c => (c > i ? c - 1 : c));
+    }), `已合并第 ${i + 1}、${i + 2} 行，保留第 ${i + 1} 行的开唱时间`);
+    select(i);
+  }
+
+  function insertAfter(i = S.sel) {
+    const at = i < 0 ? rows().length : i + 1;
+    act(s => s.edit(d => {
+      d.document.rows.splice(at, 0, {text: "", startMs: null, tail: null, exempt: false});
+      adjustCursor(d, c => (c >= at ? c + 1 : c));
+    }));
+    S.sel = at;
+    S.justInserted = at;
+    startEdit(at);
+  }
+
+  function deleteRows() {
+    const del = selectedIndices();
+    if (!del.length) return;
+    const set = new Set(del);
+    act(s => s.edit(d => {
+      d.document.rows = d.document.rows.filter((_, k) => !set.has(k));
+      adjustCursor(d, c => (set.has(c) ? -1 : c - del.filter(k => k < c).length));
+    }), `已删除第 ${U.compactLines(del.map(k => k + 1))} 行（可撤销）`);
+    S.multi.clear();
+    select(Math.min(del[0], rows().length - 1));
+  }
+
+  function toggleExempt() {
+    const idx = selectedIndices();
+    if (!idx.length) return;
+    const all = idx.every(i => rows()[i].exempt);
+    act(s => s.edit(d => { for (const i of idx) d.document.rows[i].exempt = !all; }),
+      all ? `第 ${U.compactLines(idx.map(i => i + 1))} 行恢复打点` : `第 ${U.compactLines(idx.map(i => i + 1))} 行标为无需打点`);
+  }
+
+  function clearTimes() {
+    const idx = selectedIndices();
+    if (!idx.length) return;
+    act(s => s.edit(d => {
+      for (const i of idx) {
+        const r = d.document.rows[i];
+        r.startMs = null;
+        if (r.tail) { r.tail.startMs = null; r.tail.endMs = null; }
+      }
+    }), `已清除第 ${U.compactLines(idx.map(i => i + 1))} 行的时间`);
+  }
+
+  function moveTail(dir) {
+    const i = S.sel, r = rows()[i];
+    if (!r?.tail) return;
+    const b = U.boundaries(r.text);
+    const k = b.indexOf(r.tail.index);
+    const nk = k + dir;
+    if (k < 0 || nk < 1 || nk > b.length - 2) { say("尾段不能再挪了", true); return; }
+    act(s => s.edit(d => { d.document.rows[i].tail.index = b[nk]; }),
+      () => `第 ${i + 1} 行尾段：${r.text.slice(b[nk])}`);
+  }
+
+  function removeTail() {
+    const i = S.sel;
+    if (!rows()[i]?.tail) return;
+    act(s => s.edit(d => { d.document.rows[i].tail = null; }), `第 ${i + 1} 行已取消拖音，只保留开唱`);
+  }
+
+  function undo() {
+    if (!S.session) return;
+    if (S.mode === "refine") exitMode();
+    const ok = act(s => s.undo());
+    if (!ok) { say("没有可撤销的操作"); return; }
+    followCursor();
+    say("已撤销");
+  }
+  function redo() {
+    if (!S.session) return;
+    const ok = act(s => s.redo());
+    if (!ok) { say("没有可重做的操作"); return; }
+    followCursor();
+    say("已重做");
+  }
+  function followCursor() {
+    if ((S.mode === "tap" || S.mode === "sustain") && S.snap.cursor.index >= 0) select(S.snap.cursor.index);
+  }
+
+  // ---------- 播放 ----------
+  function needAudio() {
+    if (hub.main) return true;
+    say("请先打开音频", true);
+    return false;
+  }
+
+  /** 单击试听：从该行开唱前 1 秒播放。 */
+  function listenRow(i) {
+    if (!hub.main) return;
+    const r = rows()[i];
+    if (!r || r.exempt) return;
+    const t = r.startMs ?? prevStart(i);
+    if (t === null) return;
+    hub.play(Math.max(0, t - PREROLL_LISTEN));
+  }
+
+  // ---------- 打点模式 ----------
+  function enterTap(kind) {
+    if (!S.session || !needAudio()) return;
+    if (S.mode === kind) { exitMode(); return; }
+    exitMode();
+    const start = Math.max(0, S.sel);
+    S.session.begin(start, kind === "sustain" ? "sustain" : "normal");
+    refresh();
+    if (S.snap.cursor.index < 0) { say("从选中行往后没有需要打点的行", true); return; }
+    S.mode = kind;
+    const ci = S.snap.cursor.index;
+    select(ci);
+    const anchor = rows()[ci].startMs ?? prevStart(ci) ?? 0;
+    hub.resume();
+    hub.play(Math.max(0, anchor - PREROLL_TAP));
+    render();
+    say(kind === "sustain" ? "拖音模式：每句敲三下——开唱、尾字开唱、唱完" : "打点模式：听到每句起音敲空格");
+  }
+
+  function tap(e) {
+    const c = S.snap.cursor;
+    if (c.index < 0) { exitMode(); return; }
+    const heard = hub.position(e.timeStamp);
+    let ok;
+    try {
+      ok = act(s => s.tap(heard, S.settings.comp, hub.rate));
+    } catch (err) {
+      say("当前位置超出音频范围，未写入", true);
+      return;
+    }
+    if (!ok) { exitMode(); return; }
+    const written = pointTime(rows()[c.index], c.point || "start");
+    say(`第 ${c.index + 1} 行${POINT_NAME[c.point || "start"]} ${U.formatTime(written)}`);
+    afterCursorMove();
+  }
+
+  function afterCursorMove() {
+    const ci = S.snap.cursor.index;
+    if (ci < 0) { say("已打到最后一句"); exitMode(); return; }
+    select(ci);
+  }
+
+  function skipRow() {
+    const ci = S.snap.cursor.index;
+    if (ci < 0) return;
+    act(s => s.skip(), `第 ${ci + 1} 行已跳过，留作待打点`);
+    afterCursorMove();
+  }
+
+  function skipTail() {
+    const c = S.snap.cursor;
+    if (c.index < 0 || c.point === "start") { say("先敲开唱，再按 → 跳过尾部", true); return; }
+    act(s => s.skip(true), `第 ${c.index + 1} 行只记开唱`);
+    afterCursorMove();
+  }
+
+  // ---------- 精修模式 ----------
+  function loopFor(point, t) {
+    const dur = hub.duration;
+    if (point === "end") return [Math.max(0, t - 2000), Math.min(dur, t + 1000)];
+    return LyricEditor.loopRange(t, dur);
+  }
+
+  function enterRefine(i, point = "start") {
+    if (!needAudio()) return;
+    const r = rows()[i];
+    if (!r || r.exempt) return;
+    const t = pointTime(r, point);
+    if (t === null) { say(`第 ${i + 1} 行${POINT_NAME[point]}还没有时间，先打点`, true); return; }
+    if (S.mode !== "browse" && S.mode !== "refine") exitMode();
+    commitNudge();
+    S.mode = "refine";
+    S.refine = {index: i, point, temp: null, timer: 0};
+    select(i);
+    const [a, b] = loopFor(point, t);
+    wave.zoomTo(Math.max(0, a - 1500), Math.min(hub.duration, b + 1500));
+    startLoop();
+    renderMode();
+  }
+
+  function refineTime() {
+    const rf = S.refine;
+    return rf.temp ?? pointTime(rows()[rf.index], rf.point);
+  }
+
+  function startLoop() {
+    const rf = S.refine;
+    if (!rf) return;
+    const t = refineTime();
+    const [a, b] = loopFor(rf.point, t);
+    hub.resume();
+    hub.playLoop(a, b, t);
+  }
+
+  function nudge(delta) {
+    const rf = S.refine;
+    if (!rf) return;
+    rf.temp = Math.max(0, Math.min(hub.duration, refineTime() + delta));
+    clearTimeout(rf.timer);
+    rf.timer = setTimeout(() => { commitNudge(); startLoop(); }, NUDGE_IDLE);
+    say(`第 ${rf.index + 1} 行${POINT_NAME[rf.point]} ${U.formatTime(rf.temp, 3)}`);
+  }
+
+  function commitNudge() {
+    const rf = S.refine;
+    if (!rf || rf.temp === null) return;
+    clearTimeout(rf.timer);
+    const ms = rf.temp;
+    rf.temp = null;
+    setPoint(rf.index, rf.point, ms, `第 ${rf.index + 1} 行${POINT_NAME[rf.point]}改为 ${U.formatTime(ms, 3)}`);
+  }
+
+  function refineSwitchPoint() {
+    const rf = S.refine, r = rows()[rf.index];
+    const order = r.tail ? ["start", "tail", "end"] : ["start"];
+    for (let k = 1; k <= order.length; k++) {
+      const p = order[(order.indexOf(rf.point) + k) % order.length];
+      if (pointTime(r, p) !== null) { enterRefine(rf.index, p); return; }
+    }
+  }
+
+  function refineMoveRow(dir) {
+    const rs = rows();
+    for (let i = S.refine.index + dir; i >= 0 && i < rs.length; i += dir) {
+      if (!rs[i].exempt && rs[i].startMs !== null) { enterRefine(i, "start"); return; }
+    }
+  }
+
+  /** 回到浏览。精修会提交未保存的微调并停止循环；打点模式退出时保持播放。 */
+  function exitMode() {
+    if (S.mode === "refine") { commitNudge(); hub.pause(); S.refine = null; }
+    S.mode = "browse";
+    render();
+  }
+
+  // ---------- 批量调整 ----------
+  async function applyShift() {
+    if (!S.session || S.sel < 0) { say("先选中一行", true); return; }
+    const delta = U.parseShift($("shiftInput").value);
+    if (delta === null || delta === 0) { say("请输入要移动的毫秒数，例如 −200", true); return; }
+    const kind = $("shiftRange").value;
+    const n = rows().length;
+    let idx;
+    if (kind === "all") idx = [...Array(n).keys()];
+    else if (kind === "toEnd") idx = [...Array(n - S.sel).keys()].map(k => k + S.sel);
+    else if (kind === "multi") idx = selectedIndices();
+    else idx = [S.sel];
+    const moving = idx.filter(i => { const r = rows()[i]; return !r.exempt && (r.startMs !== null || r.tail?.startMs != null || r.tail?.endMs != null); });
+    if (!moving.length) { say("所选范围内没有带时间的行", true); return; }
+    const lines = U.compactLines(moving.map(i => i + 1));
+    const sign = delta > 0 ? "+" : "−";
+    const answer = await ask({
+      title: "批量调整",
+      html: `<p>将第 <b>${lines}</b> 行（共 ${moving.length} 行）移动 <b>${sign}${Math.abs(delta)}</b> 毫秒。</p>
+        <p class="muted small">同一句的开唱、尾字开唱、唱完一起移动；无需打点和没有时间的行不受影响。提交后可一次撤销。</p>`,
+      buttons: [{label: "取消", value: "no"}, {label: "移动", value: "ok", kind: "primary"}],
+    });
+    if (answer !== "ok") return;
+    document.activeElement?.blur();
+    const before = new Set(S.issues.conflicts.map(c => c.line + ":" + c.code));
+    const res = act(s => s.shift(moving, delta));
+    if (!res.conflicts.length) { say(`第 ${lines} 行已移动 ${sign}${Math.abs(delta)} 毫秒`); return; }
+    const fresh = res.conflicts.filter(c => !before.has(c.line + ":" + c.code));
+    if (!fresh.length) {
+      // 核心的 shift 在文档里已有冲突时会拒绝任何移动；这里只在移动没有带来新冲突时代为执行。
+      act(s => s.edit(d => { for (const i of new Set(moving)) LyricLrc.moveTimes(d.document.rows[i], delta); }));
+      say(`第 ${lines} 行已移动 ${sign}${Math.abs(delta)} 毫秒（文档中原有的冲突仍在）`);
+      return;
+    }
+    await ask({
+      title: "没有移动",
+      html: `<p>这样移动会产生下列问题，已取消：</p><ul>${fresh.map(c => `<li>第 ${c.line} 行：${U.conflictText(c.code)}</li>`).join("")}</ul>`,
+    });
+  }
+
+  // ---------- 导出 ----------
+  async function exportFlow() {
+    if (!S.session) return;
+    if (S.mode === "refine") commitNudge();
+    const {pending, conflicts} = S.session.inspect();
+    const lineText = l => esc((rows()[l - 1]?.text || "（空行）").slice(0, 24));
+    if (conflicts.length) {
+      const byLine = new Map();
+      for (const c of conflicts) { if (!byLine.has(c.line)) byLine.set(c.line, []); byLine.get(c.line).push(U.conflictText(c.code)); }
+      await ask({
+        title: `有 ${byLine.size} 处顺序冲突，改正后才能导出`,
+        html: `<ul>${[...byLine].map(([l, t]) => `<li>第 ${l} 行「${lineText(l)}」：${t.join("；")}</li>`).join("")}</ul>`,
+        buttons: [{label: "去修改", value: "fix", kind: "primary"}],
+      });
+      jumpTo(conflicts[0].line - 1);
+      return;
+    }
+    const fmt = `<p><label class="field"><input type="radio" name="fmt" value="enhanced" checked> 增强 LRC（拖音行带尾字开唱和唱完）</label><br>
+      <label class="field"><input type="radio" name="fmt" value="plain"> 普通 LRC（只有行起点，给不支持尖括号时间的播放器）</label></p>`;
+    let buttons, html;
+    if (pending.length) {
+      html = `<p>还有 <b>${pending.length}</b> 行待打点：</p><ul>${pending.slice(0, 30).map(l => `<li>第 ${l} 行「${lineText(l)}」</li>`).join("")}${pending.length > 30 ? "<li>……</li>" : ""}</ul>
+        <p class="muted small">B：按前后句时间估算缺少的开唱时间；缺少的尾字开唱或唱完不写出。估算只写进导出文件，不改动编辑中的歌词。</p>` + fmt;
+      buttons = [{label: "A 返回补打", value: "back"}, {label: "B 估算后导出", value: "estimate", kind: "primary"}];
+    } else {
+      html = `<p>检查通过：没有待打点，也没有顺序冲突。</p>` + fmt;
+      buttons = [{label: "取消", value: "no"}, {label: "导出", value: "ok", kind: "primary"}];
+    }
+    let plain = false;
+    const answer = await ask({
+      title: "导出 LRC", html, buttons,
+      onOpen: (dlg) => dlg.querySelectorAll('input[name="fmt"]').forEach(r => r.addEventListener("change", () => { plain = r.value === "plain" && r.checked; })),
+    });
+    if (answer === "back") { jumpTo(pending[0] - 1); return; }
+    if (answer !== "ok" && answer !== "estimate") return;
+    const res = S.session.exportLrc({plain, estimate: answer === "estimate"});
+    if (res.text === null) {
+      await ask({
+        title: "无法导出",
+        html: `<p>估算或按百分之一秒取整后出现了下列冲突：</p><ul>${res.conflicts.map(c => `<li>第 ${c.line} 行：${U.conflictText(c.code)}</li>`).join("")}</ul>`,
+        buttons: [{label: "去修改", value: "fix", kind: "primary"}],
+      });
+      if (res.conflicts[0]) jumpTo(res.conflicts[0].line - 1);
+      return;
+    }
+    download(res.text, exportName(plain));
+    S.dirty = false;
+    say(answer === "estimate" ? `已导出；第 ${U.compactLines(pending)} 行为估算时间` : "已导出");
+  }
+
+  function exportName(plain) {
+    const base = (S.lyricsName || hub.main?.name || "歌词").replace(/\.[^.]+$/, "");
+    return `${base}.校时${plain ? ".普通" : ""}.lrc`;
+  }
+
+  function download(text, name) {
+    const url = URL.createObjectURL(new Blob([text + "\n"], {type: "text/plain;charset=utf-8"}));
+    const a = document.createElement("a");
+    a.href = url; a.download = name;
+    document.body.append(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 2000);
+  }
+
+  // ---------- 自动保存 ----------
+  let draftTimer = 0;
+  function audioKey() { return hub.main ? {name: hub.main.name, size: hub.main.size, durationMs: Math.round(hub.duration)} : null; }
+  function scheduleDraftSave() {
+    clearTimeout(draftTimer);
+    draftTimer = setTimeout(saveDraft, 400);
+  }
+  function saveDraft() {
+    if (!S.snap || !hub.main) return;
+    try {
+      localStorage.setItem(DRAFT_KEY, JSON.stringify({audio: audioKey(), lyricsName: S.lyricsName, document: S.snap.document, savedAt: Date.now(), dirty: S.dirty}));
+    } catch { say("浏览器本地存储已满，进度未能自动保存", true); }
+  }
+  function loadDraft() {
+    try { return JSON.parse(localStorage.getItem(DRAFT_KEY) || "null"); } catch { return null; }
+  }
+
+  async function offerRestore() {
+    const d = loadDraft(), k = audioKey();
+    if (!d || !k || d.audio?.name !== k.name || d.audio?.size !== k.size || Math.abs(d.audio.durationMs - k.durationMs) > 2) return false;
+    const when = new Date(d.savedAt).toLocaleString();
+    const ans = await ask({
+      title: "恢复上次的进度？",
+      html: `<p>找到这首音频上次的校时进度：歌词「${esc(d.lyricsName || "未命名")}」，共 ${d.document.rows.length} 行，保存于 ${esc(when)}。</p>`
+        + (S.snap ? `<p class="muted small">恢复后会替换当前载入的歌词。</p>` : ""),
+      buttons: [{label: "不恢复", value: "no"}, {label: "恢复", value: "ok", kind: "primary"}],
+    });
+    if (ans !== "ok") return false;
+    S.lyricsName = d.lyricsName || "";
+    newSession(d.document);
+    S.dirty = !!d.dirty;
+    say("已恢复上次的进度");
+    return true;
+  }
+
+  // ---------- 文件 ----------
+  const AUDIO_EXT = /\.(mp3|wav|flac|m4a|aac|ogg|oga|opus|webm)$/i;
+  const LYRIC_EXT = /\.(lrc|txt)$/i;
+
+  async function openAudio(file) {
+    say(`正在解码 ${file.name}……`);
+    try {
+      await hub.loadMain(file);
+    } catch (err) {
+      say(`无法解码 ${file.name}：浏览器不支持这种音频格式`, true);
+      return;
+    }
+    if (S.mode !== "browse") exitMode();
+    wave.setBuffer("mix", hub.main.buffer);
+    $("durText").textContent = U.formatTime(hub.duration, 3);
+    say(`已载入音频 ${file.name}`);
+    const restored = await offerRestore();
+    if (!restored && S.snap) {
+      // 用新音频的时长重建会话，撤销记录随之清空。
+      const sel = S.sel;
+      newSession(S.snap.document);
+      select(Math.max(0, sel));
+    }
+    render();
+  }
+
+  async function openLyrics(file) {
+    if (S.snap && S.dirty) {
+      const ans = await ask({
+        title: "替换当前歌词？",
+        html: "<p>当前歌词有未导出的修改。载入新歌词会替换它们（自动保存的草稿也会被覆盖）。</p>",
+        buttons: [{label: "取消", value: "no"}, {label: "替换", value: "ok", kind: "danger"}],
+      });
+      if (ans !== "ok") return;
+    }
+    const {text, encoding} = U.decodeBytes(await file.arrayBuffer());
+    const {document, warnings} = LyricLrc.parse(text);
+    if (!document.rows.length) { say(`${file.name} 里没有找到歌词`, true); return; }
+    S.lyricsName = file.name;
+    newSession(document);
+    S.dirty = false;
+    scheduleDraftSave();
+    const notes = [];
+    if (encoding !== "UTF-8") notes.push(`按 ${encoding} 编码读取`);
+    const untimed = document.rows.filter(r => r.startMs === null).length;
+    if (untimed === document.rows.length) notes.push("没有时间戳，整首标为待打点");
+    say(`已载入歌词 ${file.name}，${document.rows.length} 行` + (notes.length ? `（${notes.join("，")}）` : ""));
+    if (warnings.length) {
+      await ask({title: "导入提示", html: `<ul>${warnings.map(w => `<li>${esc(U.warningText(w))}</li>`).join("")}</ul>`});
+    }
+  }
+
+  async function openVocal(file) {
+    if (!needAudio()) return;
+    say(`正在解码人声轨 ${file.name}……`);
+    try { await hub.loadVocal(file); } catch { say(`无法解码 ${file.name}`, true); return; }
+    wave.setBuffer("vocal", hub.vocal.buffer);
+    $("vocalName").textContent = file.name;
+    $("vocalRemove").hidden = false;
+    $("vocalControls").hidden = false;
+    hub.setBalance(Number($("balance").value) / 100);
+    say("已载入人声轨；时间基准仍是主音频");
+  }
+
+  async function handleFiles(files) {
+    for (const f of files) {
+      if (LYRIC_EXT.test(f.name)) { await openLyrics(f); continue; }
+      if (AUDIO_EXT.test(f.name) || f.type.startsWith("audio/")) {
+        if (!hub.main) { await openAudio(f); continue; }
+        const ans = await ask({
+          title: `载入 ${f.name}`,
+          html: "<p>已经有主音频了。这个文件作为什么载入？</p>",
+          buttons: [{label: "取消", value: "no"}, {label: "人声轨", value: "vocal"}, {label: "替换主音频", value: "main", kind: "primary"}],
+        });
+        if (ans === "vocal") await openVocal(f);
+        else if (ans === "main") await openAudio(f);
+        continue;
+      }
+      say(`不认识的文件类型：${f.name}`, true);
+    }
+  }
+
+  // ---------- 校准 ----------
+  async function calibrate() {
+    const BPM = 100, COUNT = 20, SKIP = 4;
+    let times = null;
+    const offsets = [];
+    let result = null;
+    const body = document.createElement("div");
+    body.innerHTML = `<p>戴上平时打点用的耳机。点“开始”后会响 ${COUNT} 下提示音，每听到一下就按一次<kbd>空格</kbd>，尽量跟准节拍。前 ${SKIP} 下不计入。</p>
+      <p class="big-number" id="calibNum">—</p><p class="muted" id="calibInfo">当前补偿 ${S.settings.comp} 毫秒</p>`;
+    const onKey = e => {
+      if (e.code !== "Space" || e.repeat || !times) return;
+      e.preventDefault();
+      const heard = hub.heardContextTime(e.timeStamp);
+      let k = 0;
+      for (let j = 1; j < times.length; j++) if (Math.abs(times[j] - heard) < Math.abs(times[k] - heard)) k = j;
+      const off = (heard - times[k]) * 1000;
+      e.stopPropagation();
+      if (k >= SKIP && Math.abs(off) < 400) offsets.push(off);
+      body.querySelector("#calibInfo").textContent = `已记录 ${offsets.length} 下`;
+    };
+    const run = () => {
+      offsets.length = 0;
+      result = null;
+      hub.resume();
+      times = hub.metronome(BPM, COUNT);
+      body.querySelector("#calibNum").textContent = "听节拍按空格……";
+      const endMs = (times.at(-1) - hub.ctx.currentTime) * 1000 + 800;
+      setTimeout(() => {
+        times = null;
+        if (offsets.length < 6) { body.querySelector("#calibNum").textContent = "记录太少，请重来"; return; }
+        const s = offsets.slice().sort((a, b) => a - b);
+        result = Math.round(s[Math.floor(s.length / 2)]);
+        const spread = Math.round((s[Math.floor(s.length * 0.8)] - s[Math.floor(s.length * 0.2)]) / 2);
+        body.querySelector("#calibNum").textContent = `${result} 毫秒`;
+        body.querySelector("#calibInfo").textContent = `根据 ${offsets.length} 下得出，大多数偏差在 ±${spread} 毫秒内。点“采用”设为打点补偿。`;
+      }, endMs);
+    };
+    window.addEventListener("keydown", onKey, true);
+    let ans;
+    for (;;) {
+      ans = await ask({
+        title: "校准打点补偿", html: body,
+        onOpen: () => document.activeElement?.blur(),
+        buttons: [{label: "关闭", value: "no"}, {label: result === null ? "开始" : "重来", value: "run"}, {label: "采用", value: "use", kind: "primary"}],
+      });
+      if (ans === "run") { run(); continue; }
+      if (ans === "use" && result === null) { continue; }
+      break;
+    }
+    window.removeEventListener("keydown", onKey, true);
+    hub.stopAll();
+    if (ans === "use" && result !== null) {
+      S.settings.comp = result;
+      $("compInput").value = result;
+      saveSettings();
+      say(`打点补偿设为 ${result} 毫秒`);
+    }
+  }
+
+  // ---------- 预览 ----------
+  function previewAt(pos) {
+    const rf = S.refine;
+    const drag = wave.dragPreview();
+    const timeOf = (r, i, p) => {
+      if (rf && rf.temp !== null && rf.index === i && rf.point === p) return rf.temp;
+      if (drag && drag.index === i && drag.point === p) return drag.ms;
+      return pointTime(r, p);
+    };
+    const fade = S.settings.preview === "fade" ? S.settings.fadeMs : 0;
+    const timed = [];
+    rows().forEach((r, i) => { if (!r.exempt) { const t = timeOf(r, i, "start"); if (t !== null) timed.push({r, i, t}); } });
+    timed.sort((a, b) => a.t - b.t || a.i - b.i);
+    let k = -1, from = 0;
+    for (let j = 0; j < timed.length; j++) {
+      const s = fade ? Math.max(timed[j].t - fade, j ? timed[j - 1].t : 0, 0) : timed[j].t;
+      if (s <= pos) { k = j; from = s; } else break;
+    }
+    if (k < 0) return {html: "", opacity: 0, next: timed[0]?.r.text || ""};
+    const {r, i, t} = timed[k];
+    const opacity = pos >= t || t === from ? 1 : (pos - from) / (t - from);
+    let html = esc(r.text);
+    if (r.tail) {
+      const ts = timeOf(r, i, "tail");
+      const lit = ts !== null && pos >= ts;
+      html = esc(r.text.slice(0, r.tail.index)) + `<span class="${lit ? "" : "dim"}">${esc(r.text.slice(r.tail.index))}</span>`;
+    }
+    return {html, opacity: Math.max(0, Math.min(1, opacity)), next: timed[k + 1]?.r.text || "", index: i};
+  }
+
+  let lastPreview = "";
+  function updatePreview(pos) {
+    const p = previewAt(pos);
+    const sub = $("subtitle");
+    if (p.html !== lastPreview) { sub.innerHTML = p.html; lastPreview = p.html; }
+    sub.style.opacity = p.opacity;
+    const next = p.next ? "下一句：" + p.next : "";
+    if ($("nextLine").textContent !== next) $("nextLine").textContent = next;
+  }
+
+  /** 正在唱的行：开唱时间不晚于当前位置的最后一行。 */
+  function currentRow(pos) {
+    let best = -1, bt = -1;
+    rows().forEach((r, i) => { if (!r.exempt && r.startMs !== null && r.startMs <= pos && r.startMs >= bt) { best = i; bt = r.startMs; } });
+    return best;
+  }
+
+  // ---------- 每帧刷新 ----------
+  function frame() {
+    const pos = hub.position();
+    $("posText").textContent = U.formatTime(pos, 3);
+    const playing = hub.isPlaying() || !!hub.loop;
+    $("playBtn").textContent = playing ? "❚❚" : "▶";
+    if (hub.isPlaying() && S.mode !== "refine" && !wave.drag) wave.follow(pos);
+    wave.draw();
+    if (S.snap) {
+      updatePreview(pos);
+      const cr = currentRow(pos);
+      if (cr !== S.playingRow) {
+        $("list").querySelector(".row.playing")?.classList.remove("playing");
+        $("list").querySelector(`.row[data-i="${cr}"]`)?.classList.add("playing");
+        S.playingRow = cr;
+      }
+    }
+    requestAnimationFrame(frame);
+  }
+
+  // ---------- 波形 ----------
+  const wave = new Waveform($("wave"), {
+    getMarkers: liveMarkers,
+    getPosition: () => hub.position(),
+    getLoop: () => hub.loop,
+    onSeek: ms => {
+      if (S.mode === "refine") exitMode();
+      hub.seek(ms);
+    },
+    onPick: (m, e) => {
+      if (S.mode === "refine" && (S.refine.index !== m.index || S.refine.point !== m.point)) commitNudge();
+      if (e.ctrlKey || e.metaKey) select(m.index, {additive: true});
+      else if (e.shiftKey) select(m.index, {range: true});
+      else select(m.index);
+    },
+    onDrop: (m, ms) => {
+      if (S.mode === "refine") {
+        commitNudge();
+        setPoint(m.index, m.point, ms);
+        enterRefine(m.index, m.point);
+      } else {
+        setPoint(m.index, m.point, ms);
+      }
+    },
+  });
+  $("wave").addEventListener("dblclick", e => {
+    const m = wave._hit(e.offsetX);
+    if (m) enterRefine(m.index, m.point);
+  });
+
+  // ---------- 键盘 ----------
+  const typing = el => el && (el.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(el.tagName)) && !(el.type === "checkbox" || el.type === "radio" || el.type === "range");
+
+  window.addEventListener("keydown", e => {
+    if ($("dialog").open) return;
+    if (typing(e.target)) return;
+    const k = e.key, mod = e.ctrlKey || e.metaKey;
+
+    if (mod && (k === "z" || k === "Z")) { e.preventDefault(); if (e.shiftKey) redo(); else undo(); return; }
+    if (mod && (k === "y" || k === "Y")) { e.preventDefault(); redo(); return; }
+    if (mod) return;
+
+    if (S.mode === "tap" || S.mode === "sustain") {
+      if (e.code === "Space") { e.preventDefault(); if (!e.repeat) tap(e); return; }
+      if (k === "ArrowDown") { e.preventDefault(); skipRow(); return; }
+      if (k === "ArrowRight" && S.mode === "sustain") { e.preventDefault(); skipTail(); return; }
+      if (k === "Backspace") { e.preventDefault(); undo(); return; }
+      if (k === "Enter") { e.preventDefault(); hub.toggle(); return; }
+      if (k === "Escape") { e.preventDefault(); exitMode(); say("已退出打点"); return; }
+      return;
+    }
+
+    if (S.mode === "refine") {
+      if (k === "ArrowLeft" || k === "ArrowRight") { e.preventDefault(); nudge((k === "ArrowLeft" ? -1 : 1) * (e.shiftKey ? 50 : 10)); return; }
+      if (e.code === "Space") { e.preventDefault(); if (hub.loop) { commitNudge(); hub.pause(); } else startLoop(); return; }
+      if (k === "Tab") { e.preventDefault(); refineSwitchPoint(); return; }
+      if (k === "ArrowUp" || k === "ArrowDown") { e.preventDefault(); refineMoveRow(k === "ArrowUp" ? -1 : 1); return; }
+      if (k === "Escape" || k === "Enter") { e.preventDefault(); exitMode(); say("已退出精修"); return; }
+      return;
+    }
+
+    // 浏览
+    if (e.code === "Space") { e.preventDefault(); if (needAudio()) hub.toggle(); return; }
+    if (!S.snap) { if (k === "?") showHelp(); return; }
+    if (k === "ArrowUp" || k === "ArrowDown") {
+      e.preventDefault();
+      const i = S.sel + (k === "ArrowUp" ? -1 : 1);
+      if (i < 0 || i >= rows().length) return;
+      select(i, {range: e.shiftKey});
+      if (!e.shiftKey) listenRow(i);
+      return;
+    }
+    if ((k === "ArrowLeft" || k === "ArrowRight") && e.altKey) { e.preventDefault(); moveTail(k === "ArrowLeft" ? -1 : 1); return; }
+    if (k === "ArrowLeft" || k === "ArrowRight") { e.preventDefault(); if (hub.main) hub.seek(hub.position() + (k === "ArrowLeft" ? -1 : 1) * (e.shiftKey ? 5000 : 1000)); return; }
+    if (k === "Enter") { e.preventDefault(); listenRow(S.sel); return; }
+    if (k === "F2") { e.preventDefault(); startEdit(); return; }
+    if (k === "t" || k === "T") { e.preventDefault(); enterTap("tap"); return; }
+    if (k === "y" || k === "Y") { e.preventDefault(); enterTap("sustain"); return; }
+    if (k === "f" || k === "F") { e.preventDefault(); enterRefine(S.sel, "start"); return; }
+    if (k === "Escape") { S.multi.clear(); select(S.sel); return; }
+    if (k === "?") { showHelp(); }
+  });
+
+  // 鼠标点过的按钮不保留焦点，避免空格再次触发按钮。
+  document.addEventListener("mouseup", e => { const b = e.target.closest("button"); if (b && !b.closest("dialog") && !b.closest(".row-edit")) b.blur(); });
+  document.addEventListener("change", e => { if (e.target.matches("select, input[type=radio], input[type=checkbox], input[type=range]")) e.target.blur(); });
+
+  function showHelp() {
+    const row = (keys, what) => `<tr><td>${keys.map(k => `<kbd>${k}</kbd>`).join(" ")}</td><td>${what}</td></tr>`;
+    ask({
+      title: "快捷键",
+      html: `<table>
+        <tr><td colspan="2"><b>浏览</b></td></tr>
+        ${row(["空格"], "播放 / 暂停")}${row(["↑", "↓"], "上一句 / 下一句并试听（Shift 多选）")}
+        ${row(["←", "→"], "后退 / 前进 1 秒（Shift 5 秒）")}${row(["Enter"], "从选中句前 1 秒试听")}
+        ${row(["T"], "打点模式")}${row(["Y"], "拖音模式")}${row(["F"], "精修选中句的开唱")}${row(["F2"], "编辑歌词和时间")}
+        ${row(["Alt+←", "Alt+→"], "挪动尾段切分位置")}${row(["Ctrl+Z", "Ctrl+Y"], "撤销 / 重做")}
+        <tr><td colspan="2"><b>打点 / 拖音模式</b></td></tr>
+        ${row(["空格"], "写入下一个点（拖音模式依次为开唱、尾字开唱、唱完）")}${row(["↓"], "跳过本句，留作待打点")}
+        ${row(["→"], "拖音模式：跳过本句剩下的尾字开唱和唱完")}${row(["Backspace"], "撤销上一次打点")}
+        ${row(["Enter"], "播放 / 暂停")}${row(["Esc"], "退出")}
+        <tr><td colspan="2"><b>精修</b></td></tr>
+        ${row(["←", "→"], "移动 10 毫秒（Shift 50 毫秒），停手后自动从新标记前重播")}${row(["Tab"], "在开唱、尾字开唱、唱完之间切换")}
+        ${row(["↑", "↓"], "上一句 / 下一句")}${row(["空格"], "暂停 / 继续循环")}${row(["Esc"], "退出")}
+        <tr><td colspan="2"><b>编辑框</b></td></tr>
+        ${row(["Enter"], "保存")}${row(["Shift+Enter"], "在光标处拆句")}${row(["Esc"], "取消")}
+      </table>`,
+      buttons: [{label: "关闭", value: "ok", kind: "primary"}],
+    });
+  }
+
+  // ---------- 事件绑定 ----------
+  const list = $("list");
+  list.addEventListener("mousedown", e => { if (e.shiftKey || e.detail > 1) e.preventDefault(); });
+  list.addEventListener("click", e => {
+    const el = e.target.closest(".row");
+    if (!el || S.editing >= 0) return;
+    const i = Number(el.dataset.i);
+    if (e.ctrlKey || e.metaKey) { select(i, {additive: true}); return; }
+    if (e.shiftKey) { select(i, {range: true}); return; }
+    if (S.mode === "tap" || S.mode === "sustain") {
+      S.session.begin(i, S.mode === "sustain" ? "sustain" : "normal");
+      refresh();
+      const ci = S.snap.cursor.index;
+      if (ci < 0) return;
+      select(ci);
+      hub.play(Math.max(0, (rows()[ci].startMs ?? prevStart(ci) ?? 0) - PREROLL_TAP));
+      renderList();
+      return;
+    }
+    if (S.mode === "refine") exitMode();
+    select(i, {scroll: false});
+    const chip = e.target.closest(".pt");
+    const t = chip ? pointTime(rows()[i], chip.dataset.point) : null;
+    if (chip && t !== null) hub.play(Math.max(0, t - PREROLL_LISTEN));
+    else listenRow(i);
+    const r = rows()[i];
+    const at = chip ? t : r.startMs;
+    if (at !== null && at !== undefined) wave.reveal(at, 0.3);
+  });
+  list.addEventListener("dblclick", e => {
+    const el = e.target.closest(".row");
+    if (!el || S.editing >= 0 || S.mode === "tap" || S.mode === "sustain") return;
+    const chip = e.target.closest(".pt");
+    enterRefine(Number(el.dataset.i), chip ? chip.dataset.point : "start");
+  });
+
+  $("rowTools").addEventListener("click", e => {
+    const op = e.target.closest("button")?.dataset.op;
+    if (!op || !S.snap) return;
+    ({
+      edit: () => startEdit(), merge: () => mergeNext(), insert: () => insertAfter(), delete: deleteRows,
+      exempt: toggleExempt, clear: clearTimes, tailLeft: () => moveTail(-1), tailRight: () => moveTail(1), untail: removeTail,
+    })[op]?.();
+  });
+
+  $("openAudio").onclick = () => $("audioInput").click();
+  $("openLyrics").onclick = () => $("lyricsInput").click();
+  $("vocalBtn").onclick = () => $("vocalInput").click();
+  $("audioInput").onchange = e => { const f = e.target.files[0]; e.target.value = ""; if (f) openAudio(f); };
+  $("lyricsInput").onchange = e => { const f = e.target.files[0]; e.target.value = ""; if (f) openLyrics(f); };
+  $("vocalInput").onchange = e => { const f = e.target.files[0]; e.target.value = ""; if (f) openVocal(f); };
+  $("vocalRemove").onclick = () => {
+    hub.removeVocal(); wave.setBuffer("vocal", null);
+    $("vocalName").textContent = ""; $("vocalRemove").hidden = true; $("vocalControls").hidden = true; $("wfSource").value = "mix";
+  };
+  $("balance").oninput = e => hub.setBalance(Number(e.target.value) / 100);
+  $("vocalOffset").onchange = e => { const v = Math.round(Number(e.target.value) || 0); hub.setVocalOffset(v); wave.setVocalOffset(v); };
+  $("wfSource").onchange = e => wave.setSource(e.target.value);
+
+  $("playBtn").onclick = () => { if (needAudio()) { if (S.mode === "refine") exitMode(); else hub.toggle(); } };
+  $("rateSel").onchange = e => { hub.setRate(Number(e.target.value)); say(`播放速度 ${e.target.value}×（直接变速，音调随之变化；写入的时间仍是原曲位置）`); };
+  $("tapBtn").onclick = () => enterTap("tap");
+  $("sustainBtn").onclick = () => enterTap("sustain");
+  $("compInput").value = S.settings.comp;
+  $("compInput").onchange = e => { S.settings.comp = Math.round(Number(e.target.value) || 0); e.target.value = S.settings.comp; saveSettings(); };
+  $("calibBtn").onclick = calibrate;
+  $("undoBtn").onclick = undo;
+  $("redoBtn").onclick = redo;
+  $("exportBtn").onclick = exportFlow;
+  $("helpBtn").onclick = showHelp;
+  $("shiftBtn").onclick = applyShift;
+  $("shiftInput").addEventListener("keydown", e => { if (e.key === "Enter") { e.preventDefault(); e.target.blur(); applyShift(); } });
+
+  const cycle = (lines, label) => {
+    if (!lines.length) return;
+    const next = lines.find(l => l - 1 > S.sel) ?? lines[0];
+    jumpTo(next - 1);
+    say(`${label}：第 ${next} 行（共 ${lines.length} 处）`);
+  };
+  $("pendingBtn").onclick = () => cycle(S.issues.pending, "待打点");
+  $("conflictBtn").onclick = () => {
+    const lines = [...new Set(S.issues.conflicts.map(c => c.line))].sort((a, b) => a - b);
+    cycle(lines, "冲突");
+    const codes = S.conflictLines.get(S.sel + 1);
+    if (codes) say(`冲突：第 ${S.sel + 1} 行${codes.map(U.conflictText).join("；")}（共 ${lines.length} 处）`);
+  };
+
+  document.querySelectorAll('input[name="pv"]').forEach(r => {
+    r.checked = r.value === S.settings.preview;
+    r.onchange = () => { S.settings.preview = r.value; saveSettings(); };
+  });
+  $("fadeMs").value = S.settings.fadeMs;
+  $("fadeMs").onchange = e => { S.settings.fadeMs = Math.max(0, Math.round(Number(e.target.value) || 0)); e.target.value = S.settings.fadeMs; saveSettings(); };
+  $("clickOn").checked = S.settings.clickOn;
+  hub.clickOn = S.settings.clickOn;
+  $("clickOn").onchange = e => { S.settings.clickOn = hub.clickOn = e.target.checked; saveSettings(); };
+
+  $("zoomIn").onclick = () => wave.zoomBy(0.5);
+  $("zoomOut").onclick = () => wave.zoomBy(2);
+  $("zoomFit").onclick = () => wave.fitAll();
+
+  // 拖入文件
+  let dragDepth = 0;
+  window.addEventListener("dragenter", e => { if (e.dataTransfer?.types.includes("Files")) { dragDepth++; $("dropOverlay").hidden = false; } });
+  window.addEventListener("dragleave", () => { if (--dragDepth <= 0) { dragDepth = 0; $("dropOverlay").hidden = true; } });
+  window.addEventListener("dragover", e => e.preventDefault());
+  window.addEventListener("drop", e => {
+    e.preventDefault();
+    dragDepth = 0; $("dropOverlay").hidden = true;
+    const files = [...(e.dataTransfer?.files || [])];
+    // 先载入音频，再载入歌词，这样恢复提示和时长检查都基于音频。
+    files.sort((a, b) => (LYRIC_EXT.test(a.name) ? 1 : 0) - (LYRIC_EXT.test(b.name) ? 1 : 0));
+    handleFiles(files);
+  });
+
+  window.addEventListener("beforeunload", e => {
+    if (S.dirty) { saveDraft(); e.preventDefault(); e.returnValue = ""; }
+  });
+  window.addEventListener("pagehide", () => { if (S.snap) saveDraft(); });
+
+  // 供自动化检查读取状态。
+  globalThis.__lyricTimer = {S, hub, wave, rows, act, select, enterTap, enterRefine, exportFlow, handleFiles};
+
+  render();
+  requestAnimationFrame(frame);
+})();
