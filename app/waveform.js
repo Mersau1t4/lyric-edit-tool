@@ -2,7 +2,7 @@
  * 波形时间轴：时间刻度、波形、底部歌词轨、标记、循环范围和播放头。
  * 滚轮缩放，Shift+滚轮或横向滑动平移；单击空白处定位，拖动空白处平移，拖动标记修改时间。
  * 歌词轨把每句画成一块：普通行从开唱到下一句开唱，拖音行到唱完，尾段另色。
- * 块的边缘就是标记，拖边缘即改时间；单击块选中试听，拖块身平移视图。
+ * 块的边缘就是标记，拖边缘即改时间；单击块选中试听，拖块身平移视图，按住 Alt 拖块身整句移动。
  * 标记由页面提供：[{index, point: "start"|"tail"|"end", ms, label, state}]
  */
 (() => {
@@ -42,7 +42,7 @@
   class Waveform {
     constructor(el, opts) {
       this.el = el;
-      this.o = opts; // {getMarkers, getPosition, getLoop, onSeek, onPick, onDrop, onRowClick}
+      this.o = opts; // {getMarkers, getPosition, getLoop, onSeek, onPick, onDrop, onRowClick, planMove, clampMove, onMove}
       this.bg = el.querySelector(".wf-bg");
       this.fg = el.querySelector(".wf-fg");
       this.peaks = {mix: null, vocal: null};
@@ -162,12 +162,19 @@
       }
     }
 
+    /** 标记在拖动中的显示时间。 */
+    _liveMs(m) {
+      const d = this.drag;
+      if (d && d.kind === "marker" && d.m.index === m.index && d.m.point === m.point) return d.ms;
+      if (d && d.kind === "move" && d.indices.has(m.index)) return m.ms + d.delta;
+      return m.ms;
+    }
+
     /** 把标记整理成歌词块，按开唱时间排序。普通行画到下一句开唱，拖音行画到唱完。 */
     _buildBlocks(markers) {
       const byRow = new Map();
       for (const m of markers) {
-        const d = this.drag;
-        const ms = d && d.kind === "marker" && d.m.index === m.index && d.m.point === m.point ? d.ms : m.ms;
+        const ms = this._liveMs(m);
         let b = byRow.get(m.index);
         if (!b) byRow.set(m.index, b = {index: m.index, state: m.state, label: "", start: null, tail: null, end: null});
         b[m.point] = ms;
@@ -234,8 +241,9 @@
       this._drawLane(ctx, W, H);
 
       for (const m of markers) {
-        const dragging = this.drag && this.drag.kind === "marker" && this.drag.m.index === m.index && this.drag.m.point === m.point;
-        const x = this.x(dragging ? this.drag.ms : m.ms);
+        const dragging = this.drag && ((this.drag.kind === "marker" && this.drag.m.index === m.index && this.drag.m.point === m.point)
+          || (this.drag.kind === "move" && this.drag.indices.has(m.index)));
+        const x = this.x(this._liveMs(m));
         if (x < -2 || x > W + 2) continue;
         const color = m.state === "selected" ? "#ffcc33" : m.state === "conflict" ? "#ff6b6b" : m.state === "multi" ? "#ffe08a" : "rgba(228,232,238,0.7)";
         ctx.strokeStyle = color;
@@ -254,6 +262,15 @@
         ctx.fillStyle = "#ffcc33"; ctx.fillRect(x + 2, H - LANE - 20, w, 16);
         ctx.fillStyle = "#11141a"; ctx.fillText(label, x + 6, H - LANE - 18);
       }
+      if (this.drag && this.drag.kind === "move" && this.drag.moved) {
+        ctx.font = "11px system-ui, sans-serif"; ctx.textBaseline = "top";
+        const d = this.drag, first = this.blocks.find(b => d.indices.has(b.index));
+        const sign = d.delta > 0 ? "+" : d.delta < 0 ? "−" : "±";
+        const label = `${sign}${Math.abs(d.delta)} 毫秒${d.blocked ? "（碰到相邻句）" : ""}`;
+        const x = first ? this.x(first.start) : 0, w = ctx.measureText(label).width + 8;
+        ctx.fillStyle = d.blocked ? "#f0a030" : "#ffcc33"; ctx.fillRect(x + 2, H - LANE - 20, w, 16);
+        ctx.fillStyle = "#11141a"; ctx.fillText(label, x + 6, H - LANE - 18);
+      }
 
       const px = this.x(this.o.getPosition());
       if (px >= 0 && px <= W) {
@@ -264,6 +281,8 @@
 
     /** 拖动中的标记（供页面显示预览）。 */
     dragPreview() { return this.drag && this.drag.kind === "marker" && this.drag.moved ? {index: this.drag.m.index, point: this.drag.m.point, ms: this.drag.ms} : null; }
+    /** 整句移动中的行和位移（供页面显示预览）。 */
+    movePreview() { return this.drag && this.drag.kind === "move" && this.drag.moved ? {indices: [...this.drag.indices], delta: this.drag.delta} : null; }
 
     // ---------- 交互 ----------
     _hit(px) {
@@ -293,6 +312,15 @@
       el.addEventListener("pointerdown", e => {
         if (e.button !== 0 || !this.duration) return;
         el.setPointerCapture(e.pointerId);
+        if (e.altKey && this.o.planMove) {
+          const b = this.blockAt(e.offsetX, e.offsetY);
+          const indices = b && this.o.planMove(b.index, e);
+          if (indices && indices.length) {
+            e.preventDefault();
+            this.drag = {kind: "move", indices: new Set(indices), x0: e.offsetX, delta: 0, blocked: false, moved: false, block: b};
+            return;
+          }
+        }
         const hit = this._hit(e.offsetX);
         const block = hit ? null : this.blockAt(e.offsetX, e.offsetY);
         if (hit) {
@@ -304,12 +332,17 @@
       });
       el.addEventListener("pointermove", e => {
         if (!this.drag) {
-          el.style.cursor = this._hit(e.offsetX) ? "ew-resize" : this.blockAt(e.offsetX, e.offsetY) ? "pointer" : "crosshair";
+          const b = this.blockAt(e.offsetX, e.offsetY);
+          el.style.cursor = e.altKey && b ? "move" : this._hit(e.offsetX) ? "ew-resize" : b ? "pointer" : "crosshair";
           return;
         }
         if (Math.abs(e.offsetX - this.drag.x0) > 3) this.drag.moved = true;
         if (!this.drag.moved) return;
-        if (this.drag.kind === "marker") {
+        if (this.drag.kind === "move") {
+          const want = Math.round((e.offsetX - this.drag.x0) * this.msPerPx);
+          const r = this.o.clampMove([...this.drag.indices], want);
+          this.drag.delta = r.delta; this.drag.blocked = r.blocked;
+        } else if (this.drag.kind === "marker") {
           this.drag.ms = Math.round(clamp(this.drag.m.ms + (e.offsetX - this.drag.x0) * this.msPerPx, 0, this.duration));
         } else {
           this.panBy(this.drag.last - e.offsetX);
@@ -320,7 +353,10 @@
         const d = this.drag;
         this.drag = null;
         if (!d) return;
-        if (d.kind === "marker" && d.moved && d.ms !== d.m.ms) this.o.onDrop(d.m, d.ms);
+        if (d.kind === "move") {
+          if (d.moved && d.delta) this.o.onMove([...d.indices], d.delta);
+          else if (!d.moved) this.o.onRowClick?.(d.block.index, e);
+        } else if (d.kind === "marker" && d.moved && d.ms !== d.m.ms) this.o.onDrop(d.m, d.ms);
         else if (d.kind === "pan" && !d.moved) {
           if (d.block) this.o.onRowClick?.(d.block.index, e);
           else this.o.onSeek(this.at(e.offsetX));

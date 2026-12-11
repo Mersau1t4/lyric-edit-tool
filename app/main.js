@@ -668,6 +668,42 @@
   }
 
   // ---------- 批量调整 ----------
+  const conflictKey = c => c.line + ":" + c.code;
+  const hasTimes = r => !r.exempt && (r.startMs !== null || r.tail?.startMs != null || r.tail?.endMs != null);
+
+  /** 预演移动：返回移动后新出现的冲突，文档里原有的冲突不算。 */
+  function shiftConflicts(idx, delta) {
+    const doc = structuredClone(S.snap.document);
+    for (const i of new Set(idx)) if (!doc.rows[i].exempt) LyricLrc.moveTimes(doc.rows[i], delta);
+    const before = new Set(S.issues.conflicts.map(conflictKey));
+    return LyricLrc.inspect(doc, hub.duration || Infinity).conflicts.filter(c => !before.has(conflictKey(c)));
+  }
+
+  /** 移动若干行（一步撤销）。会产生新冲突时不动，返回这些冲突。 */
+  function doShift(idx, delta, message) {
+    const fresh = shiftConflicts(idx, delta);
+    if (fresh.length) return fresh;
+    // 核心的 shift 在文档里已有冲突时会拒绝任何移动；这时改用 edit 执行同样的移动。
+    if (!S.issues.conflicts.length) act(s => s.shift(idx, delta), message);
+    else act(s => s.edit(d => { for (const i of new Set(idx)) if (!d.document.rows[i].exempt) LyricLrc.moveTimes(d.document.rows[i], delta); }), message);
+    return [];
+  }
+
+  /** 拖动整句时能走到的最远位移：碰到相邻句就停在它前面 10 毫秒。 */
+  function clampMove(idx, want) {
+    if (!want || !shiftConflicts(idx, want).length) return {delta: want, blocked: false};
+    let ok = 0, bad = want;
+    while (Math.abs(bad - ok) > 1) {
+      const mid = Math.trunc((ok + bad) / 2);
+      if (shiftConflicts(idx, mid).length) bad = mid; else ok = mid;
+    }
+    // 退开 10 毫秒，免得和相邻句时间重合（导出精度是百分之一秒）。
+    const back = ok - Math.sign(want) * 10;
+    return {delta: Math.sign(back) === Math.sign(want) ? back : 0, blocked: true};
+  }
+
+  const signed = d => `${d > 0 ? "+" : "−"}${Math.abs(d)}`;
+
   async function applyShift() {
     if (!S.session || S.sel < 0) { say("先选中一行", true); return; }
     const delta = U.parseShift($("shiftInput").value);
@@ -679,7 +715,7 @@
     else if (kind === "toEnd") idx = [...Array(n - S.sel).keys()].map(k => k + S.sel);
     else if (kind === "multi") idx = selectedIndices();
     else idx = [S.sel];
-    const moving = idx.filter(i => { const r = rows()[i]; return !r.exempt && (r.startMs !== null || r.tail?.startMs != null || r.tail?.endMs != null); });
+    const moving = idx.filter(i => hasTimes(rows()[i]));
     if (!moving.length) { say("所选范围内没有带时间的行", true); return; }
     const lines = U.compactLines(moving.map(i => i + 1));
     const sign = delta > 0 ? "+" : "−";
@@ -691,16 +727,8 @@
     });
     if (answer !== "ok") return;
     document.activeElement?.blur();
-    const before = new Set(S.issues.conflicts.map(c => c.line + ":" + c.code));
-    const res = act(s => s.shift(moving, delta));
-    if (!res.conflicts.length) { say(`第 ${lines} 行已移动 ${sign}${Math.abs(delta)} 毫秒`); return; }
-    const fresh = res.conflicts.filter(c => !before.has(c.line + ":" + c.code));
-    if (!fresh.length) {
-      // 核心的 shift 在文档里已有冲突时会拒绝任何移动；这里只在移动没有带来新冲突时代为执行。
-      act(s => s.edit(d => { for (const i of new Set(moving)) LyricLrc.moveTimes(d.document.rows[i], delta); }));
-      say(`第 ${lines} 行已移动 ${sign}${Math.abs(delta)} 毫秒（文档中原有的冲突仍在）`);
-      return;
-    }
+    const fresh = doShift(moving, delta, `第 ${lines} 行已移动 ${sign}${Math.abs(delta)} 毫秒`);
+    if (!fresh.length) return;
     await ask({
       title: "没有移动",
       html: `<p>这样移动会产生下列问题，已取消：</p><ul>${fresh.map(c => `<li>第 ${c.line} 行：${U.conflictText(c.code)}</li>`).join("")}</ul>`,
@@ -949,11 +977,13 @@
   // ---------- 预览 ----------
   function previewAt(pos) {
     const rf = S.refine;
-    const drag = wave.dragPreview();
+    const drag = wave.dragPreview(), mv = wave.movePreview();
     const timeOf = (r, i, p) => {
       if (rf && rf.temp !== null && rf.index === i && rf.point === p) return rf.temp;
       if (drag && drag.index === i && drag.point === p) return drag.ms;
-      return pointTime(r, p);
+      const t = pointTime(r, p);
+      if (mv && t !== null && mv.indices.includes(i)) return t + mv.delta;
+      return t;
     };
     const fade = S.settings.preview === "fade" ? S.settings.fadeMs : 0;
     const timed = [];
@@ -993,29 +1023,35 @@
     return best;
   }
 
-  /** 拖动标记或精修微调时，列表里对应的时间跟着变；停止后恢复为文档里的值。 */
-  let liveCell = null;
+  /** 拖动标记、整句移动或精修微调时，列表里对应的时间跟着变；停止后恢复为文档里的值。 */
+  let liveCells = new Map(); // "行:点" → 显示的毫秒
   function updateLiveList() {
-    const drag = wave.dragPreview();
-    const rf = S.refine;
-    const live = drag || (rf && rf.temp !== null ? {index: rf.index, point: rf.point, ms: rf.temp} : null);
-    const cellOf = (i, p) => {
+    const live = new Map();
+    const drag = wave.dragPreview(), mv = wave.movePreview(), rf = S.refine;
+    if (drag) live.set(`${drag.index}:${drag.point}`, drag.ms);
+    if (rf && rf.temp !== null) live.set(`${rf.index}:${rf.point}`, rf.temp);
+    if (mv) for (const i of mv.indices) for (const p of ["start", "tail", "end"]) {
+      const t = pointTime(rows()[i], p);
+      if (t !== null) live.set(`${i}:${p}`, t + mv.delta);
+    }
+    const cellOf = key => {
+      const [i, p] = key.split(":");
       const row = $("list").querySelector(`.row[data-i="${i}"]`);
       return row && (p === "start" ? row.querySelector(".time") : row.querySelector(`.pt[data-point="${p}"]`));
     };
-    const label = (p, ms) => (p === "start" ? "" : p === "tail" ? "尾 " : "止 ") + U.formatTime(ms);
-    if (liveCell && (!live || live.index !== liveCell.index || live.point !== liveCell.point)) {
-      const el = cellOf(liveCell.index, liveCell.point);
-      const r = rows()[liveCell.index];
-      if (el && r) { el.classList.remove("live"); el.textContent = label(liveCell.point, pointTime(r, liveCell.point)); }
-      liveCell = null;
+    const label = (key, ms) => { const p = key.split(":")[1]; return (p === "start" ? "" : p === "tail" ? "尾 " : "止 ") + U.formatTime(ms); };
+    for (const key of liveCells.keys()) {
+      if (live.has(key)) continue;
+      const el = cellOf(key), r = rows()[Number(key.split(":")[0])];
+      if (el && r) { el.classList.remove("live"); el.textContent = label(key, pointTime(r, key.split(":")[1])); }
     }
-    if (!live) return;
-    const el = cellOf(live.index, live.point);
-    if (!el) return;
-    el.classList.add("live");
-    el.textContent = label(live.point, live.ms);
-    liveCell = {index: live.index, point: live.point};
+    for (const [key, ms] of live) {
+      const el = cellOf(key), text = label(key, ms);
+      if (!el) continue;
+      el.classList.add("live");
+      if (el.textContent !== text) el.textContent = text;
+    }
+    liveCells = live;
   }
 
   // ---------- 每帧刷新 ----------
@@ -1067,6 +1103,20 @@
       if (S.editing >= 0) return;
       clickRow(i, e);
       scrollToRow(i);
+    },
+    // 按住 Alt 拖块身：整句移动。拖的行在多选里时，选中的行一起移动。
+    planMove: i => {
+      if (S.editing >= 0 || S.mode === "tap" || S.mode === "sustain" || !S.snap) return null;
+      if (S.mode === "refine") exitMode();
+      const group = S.multi.size > 1 && S.multi.has(i) ? selectedIndices() : (select(i, {scroll: false}), [i]);
+      scrollToRow(i);
+      return group.filter(k => hasTimes(rows()[k]));
+    },
+    clampMove,
+    onMove: (idx, delta) => {
+      const lines = U.compactLines(idx.map(i => i + 1));
+      const fresh = doShift(idx, delta, `第 ${lines} 行已移动 ${signed(delta)} 毫秒`);
+      if (fresh.length) say(`没有移动：第 ${fresh[0].line} 行${U.conflictText(fresh[0].code)}`, true);
     },
   });
   $("wave").addEventListener("dblclick", e => {
@@ -1153,7 +1203,7 @@
         ${row(["↑", "↓"], "上一句 / 下一句")}${row(["空格"], "暂停 / 继续循环")}${row(["Esc"], "退出")}
         <tr><td colspan="2"><b>时间轴</b></td></tr>
         ${row(["拖竖线", "拖块边缘"], "改开唱、尾字开唱或唱完，拖动中列表和预览实时变化，松手记为一步撤销")}
-        ${row(["单击歌词块"], "选中并试听")}${row(["双击歌词块"], "精修这句开唱")}${row(["拖块身", "拖空白"], "平移视图")}
+        ${row(["单击歌词块"], "选中并试听")}${row(["双击歌词块"], "精修这句开唱")}${row(["Alt+拖块身"], "整句移动（多选时选中的行一起移动），碰到相邻句停住")}${row(["拖块身", "拖空白"], "平移视图")}
         ${row(["滚轮"], "缩放（Shift 平移）")}${row(["单击空白"], "定位")}
         <tr><td colspan="2"><b>编辑框</b></td></tr>
         ${row(["Enter"], "保存")}${row(["Shift+Enter"], "在光标处拆句")}${row(["Esc"], "取消")}
