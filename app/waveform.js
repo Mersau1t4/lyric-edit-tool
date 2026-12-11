@@ -1,11 +1,15 @@
 /*
- * 波形时间轴：波形、时间刻度、标记、循环范围和播放头。
+ * 波形时间轴：时间刻度、波形、底部歌词轨、标记、循环范围和播放头。
  * 滚轮缩放，Shift+滚轮或横向滑动平移；单击空白处定位，拖动空白处平移，拖动标记修改时间。
+ * 歌词轨把每句画成一块：普通行从开唱到下一句开唱，拖音行到唱完，尾段另色。
+ * 块的边缘就是标记，拖边缘即改时间；单击块选中试听，拖块身平移视图。
  * 标记由页面提供：[{index, point: "start"|"tail"|"end", ms, label, state}]
  */
 (() => {
   "use strict";
   const BUCKET = 128;
+  const TOP = 20;   // 时间刻度高度
+  const LANE = 30;  // 歌词轨高度
   const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
 
   /** 多级峰值：第 k 级每格覆盖 BUCKET·2^k 个采样，存最小值和最大值（各声道合并）。 */
@@ -38,7 +42,7 @@
   class Waveform {
     constructor(el, opts) {
       this.el = el;
-      this.o = opts; // {getMarkers, getPosition, getLoop, onSeek, onPick, onDrop}
+      this.o = opts; // {getMarkers, getPosition, getLoop, onSeek, onPick, onDrop, onRowClick}
       this.bg = el.querySelector(".wf-bg");
       this.fg = el.querySelector(".wf-fg");
       this.peaks = {mix: null, vocal: null};
@@ -49,6 +53,7 @@
       this.msPerPx = 20;
       this.dirty = true;
       this.drag = null;
+      this.blocks = [];
       new ResizeObserver(() => this.resize()).observe(el);
       this._bind();
       this.resize();
@@ -114,7 +119,7 @@
       const ctx = this.bg.getContext("2d"), W = this.width, H = this.height;
       ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
       ctx.clearRect(0, 0, W, H);
-      const top = 20, mid = top + (H - top) / 2, amp = (H - top) / 2 - 3;
+      const top = TOP, bottom = H - LANE, mid = top + (bottom - top) / 2, amp = (bottom - top) / 2 - 3;
       const steps = [10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 15000, 30000, 60000];
       const step = steps.find(s => s / this.msPerPx >= 80) || 60000;
       ctx.font = "11px system-ui, sans-serif"; ctx.textBaseline = "top";
@@ -128,6 +133,8 @@
       }
       ctx.stroke();
       ctx.beginPath(); ctx.moveTo(0, top - 0.5); ctx.lineTo(W, top - 0.5); ctx.stroke();
+      ctx.fillStyle = "#14171d"; ctx.fillRect(0, bottom, W, LANE);
+      ctx.beginPath(); ctx.moveTo(0, bottom + 0.5); ctx.lineTo(W, bottom + 0.5); ctx.stroke();
 
       const pk = (this.source === "vocal" && this.peaks.vocal) || this.peaks.mix;
       if (!pk) return;
@@ -155,53 +162,97 @@
       }
     }
 
+    /** 把标记整理成歌词块，按开唱时间排序。普通行画到下一句开唱，拖音行画到唱完。 */
+    _buildBlocks(markers) {
+      const byRow = new Map();
+      for (const m of markers) {
+        const d = this.drag;
+        const ms = d && d.kind === "marker" && d.m.index === m.index && d.m.point === m.point ? d.ms : m.ms;
+        let b = byRow.get(m.index);
+        if (!b) byRow.set(m.index, b = {index: m.index, state: m.state, label: "", start: null, tail: null, end: null});
+        b[m.point] = ms;
+        if (m.point === "start") b.label = m.label;
+      }
+      const list = [...byRow.values()].filter(b => b.start !== null).sort((a, b) => a.start - b.start || a.index - b.index);
+      list.forEach((b, k) => {
+        let next = this.duration;
+        for (let j = k + 1; j < list.length; j++) if (list[j].start > b.start) { next = list[j].start; break; }
+        b.to = b.end !== null && b.end > b.start ? b.end : Math.max(next, b.start);
+        b.order = k;
+      });
+      return list;
+    }
+
+    _drawLane(ctx, W, H) {
+      const y = H - LANE + 4, h = LANE - 8;
+      ctx.font = "12px system-ui, sans-serif"; ctx.textBaseline = "middle";
+      // 选中和多选的块最后画，压在别的块上面。
+      const rank = b => (b.state === "selected" ? 2 : b.state === "multi" ? 1 : 0);
+      const drawn = [...this.blocks].sort((a, b) => rank(a) - rank(b));
+      for (const b of drawn) {
+        const x0 = this.x(b.start), x1 = this.x(b.to);
+        if (x1 < 0 || x0 > W) continue;
+        const w = Math.max(2, x1 - x0);
+        const base = b.state === "selected" ? "#7a6420" : b.state === "conflict" ? "#6e2a2a" : b.state === "multi" ? "#5c5230"
+          : b.order % 2 ? "#26364f" : "#2e4466";
+        ctx.fillStyle = base;
+        ctx.fillRect(x0, y, w, h);
+        if (b.tail !== null && b.tail > b.start && b.tail < b.to) {
+          const xt = this.x(b.tail);
+          ctx.fillStyle = b.state === "selected" ? "#8a5fd0" : "#5a3f8c";
+          ctx.fillRect(xt, y, x1 - xt, h);
+        }
+        ctx.strokeStyle = b.state === "selected" ? "#ffcc33" : b.state === "conflict" ? "#ff6b6b" : "rgba(228,232,238,0.35)";
+        ctx.lineWidth = b.state === "selected" ? 1.5 : 1;
+        ctx.strokeRect(Math.round(x0) + 0.5, y + 0.5, Math.max(1, Math.round(w) - 1), h - 1);
+        // 文字贴住可见部分的左侧，超出块宽的部分裁掉。
+        const tx = Math.max(x0, 0) + 5, room = Math.min(x1, W) - tx - 3;
+        if (room > 8) {
+          ctx.save();
+          ctx.beginPath(); ctx.rect(tx, y, room, h); ctx.clip();
+          ctx.fillStyle = b.state === "selected" ? "#fff4cc" : "#e4e8ee";
+          ctx.fillText(`${b.index + 1} ${b.label}`, tx, y + h / 2 + 1);
+          ctx.restore();
+        }
+      }
+    }
+
     draw() {
       if (this.dirty) { this._drawBg(); this.dirty = false; }
       const ctx = this.fg.getContext("2d"), W = this.width, H = this.height;
       ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
       ctx.clearRect(0, 0, W, H);
+      const markers = this.o.getMarkers();
+      this.blocks = this._buildBlocks(markers);
 
       const loop = this.o.getLoop();
       if (loop) {
         ctx.fillStyle = "rgba(255, 196, 0, 0.10)";
-        ctx.fillRect(this.x(loop.start), 20, (loop.end - loop.start) / this.msPerPx, H - 20);
+        ctx.fillRect(this.x(loop.start), TOP, (loop.end - loop.start) / this.msPerPx, H - TOP - LANE);
       }
 
-      ctx.font = "11px system-ui, sans-serif"; ctx.textBaseline = "top";
-      let row = 0;
-      for (const m of this.o.getMarkers()) {
+      this._drawLane(ctx, W, H);
+
+      for (const m of markers) {
         const dragging = this.drag && this.drag.kind === "marker" && this.drag.m.index === m.index && this.drag.m.point === m.point;
-        const ms = dragging ? this.drag.ms : m.ms;
-        const x = this.x(ms);
-        if (x < -220 || x > W + 2) continue;
-        const color = m.state === "selected" ? "#ffcc33" : m.state === "conflict" ? "#ff6b6b" : m.state === "multi" ? "#ffe08a" : "#e4e8ee";
+        const x = this.x(dragging ? this.drag.ms : m.ms);
+        if (x < -2 || x > W + 2) continue;
+        const color = m.state === "selected" ? "#ffcc33" : m.state === "conflict" ? "#ff6b6b" : m.state === "multi" ? "#ffe08a" : "rgba(228,232,238,0.7)";
         ctx.strokeStyle = color;
-        ctx.lineWidth = m.state === "selected" ? 2 : 1;
+        ctx.lineWidth = m.state === "selected" || dragging ? 2 : 1;
         if (m.point === "tail") ctx.setLineDash([5, 3]);
         if (m.point === "end") ctx.setLineDash([2, 3]);
         const xs = Math.round(x) + 0.5;
-        ctx.beginPath(); ctx.moveTo(xs, 20); ctx.lineTo(xs, H); ctx.stroke();
+        ctx.beginPath(); ctx.moveTo(xs, TOP); ctx.lineTo(xs, H); ctx.stroke();
         ctx.setLineDash([]);
-        let label;
-        if (m.point === "start") {
-          const raw = `${m.index + 1} ${m.label}`;
-          label = raw.length > 14 ? raw.slice(0, 14) + "…" : raw;
-        } else {
-          label = m.point === "tail" ? `${m.index + 1} 尾` : `${m.index + 1} 止`;
-        }
-        const y = m.point === "start" ? 24 + (row++ % 3) * 15 : H - 16;
-        const tw = ctx.measureText(label).width + 6;
-        ctx.fillStyle = m.state === "selected" ? "rgba(255,204,51,0.92)" : "rgba(17,20,26,0.82)";
-        ctx.fillRect(x + 2, y, tw, 14);
-        ctx.fillStyle = m.state === "selected" ? "#11141a" : color;
-        ctx.fillText(label, x + 5, y + 1);
       }
 
       if (this.drag && this.drag.kind === "marker" && this.drag.moved) {
+        ctx.font = "11px system-ui, sans-serif"; ctx.textBaseline = "top";
         const x = this.x(this.drag.ms), label = fmt(this.drag.ms);
         const w = ctx.measureText(label).width + 8;
-        ctx.fillStyle = "#ffcc33"; ctx.fillRect(x + 2, H - 34, w, 16);
-        ctx.fillStyle = "#11141a"; ctx.fillText(label, x + 6, H - 32);
+        ctx.fillStyle = "#ffcc33"; ctx.fillRect(x + 2, H - LANE - 20, w, 16);
+        ctx.fillStyle = "#11141a"; ctx.fillText(label, x + 6, H - LANE - 18);
       }
 
       const px = this.x(this.o.getPosition());
@@ -224,21 +275,38 @@
       return best;
     }
 
+    /** 歌词轨上 (px, py) 处的块；重叠时取画在最上面的。 */
+    blockAt(px, py) {
+      if (py < this.height - LANE) return null;
+      const t = this.at(px);
+      let best = null;
+      const rank = b => (b.state === "selected" ? 2 : b.state === "multi" ? 1 : 0);
+      for (const b of this.blocks) {
+        if (t < b.start || t > b.to) continue;
+        if (!best || rank(b) > rank(best) || (rank(b) === rank(best) && b.order > best.order)) best = b;
+      }
+      return best;
+    }
+
     _bind() {
       const el = this.fg;
       el.addEventListener("pointerdown", e => {
         if (e.button !== 0 || !this.duration) return;
         el.setPointerCapture(e.pointerId);
         const hit = this._hit(e.offsetX);
+        const block = hit ? null : this.blockAt(e.offsetX, e.offsetY);
         if (hit) {
           this.o.onPick(hit, e);
           this.drag = {kind: "marker", m: hit, x0: e.offsetX, ms: hit.ms, moved: false};
         } else {
-          this.drag = {kind: "pan", x0: e.offsetX, last: e.offsetX, moved: false};
+          this.drag = {kind: "pan", x0: e.offsetX, last: e.offsetX, moved: false, block};
         }
       });
       el.addEventListener("pointermove", e => {
-        if (!this.drag) { el.style.cursor = this._hit(e.offsetX) ? "ew-resize" : "crosshair"; return; }
+        if (!this.drag) {
+          el.style.cursor = this._hit(e.offsetX) ? "ew-resize" : this.blockAt(e.offsetX, e.offsetY) ? "pointer" : "crosshair";
+          return;
+        }
         if (Math.abs(e.offsetX - this.drag.x0) > 3) this.drag.moved = true;
         if (!this.drag.moved) return;
         if (this.drag.kind === "marker") {
@@ -253,7 +321,10 @@
         this.drag = null;
         if (!d) return;
         if (d.kind === "marker" && d.moved && d.ms !== d.m.ms) this.o.onDrop(d.m, d.ms);
-        else if (d.kind === "pan" && !d.moved) this.o.onSeek(this.at(e.offsetX));
+        else if (d.kind === "pan" && !d.moved) {
+          if (d.block) this.o.onRowClick?.(d.block.index, e);
+          else this.o.onSeek(this.at(e.offsetX));
+        }
       });
       el.addEventListener("pointercancel", () => { this.drag = null; });
       el.addEventListener("wheel", e => {

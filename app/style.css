@@ -6,7 +6,7 @@
 * { box-sizing: border-box; }
 html, body { height: 100%; margin: 0; }
 body {
-  display: grid; grid-template-rows: auto auto minmax(0, 1fr) 200px auto; min-width: 760px;
+  display: grid; grid-template-rows: auto auto minmax(0, 1fr) 230px auto; min-width: 760px;
   background: var(--bg); color: var(--text);
   font: 13px/1.45 system-ui, -apple-system, "PingFang SC", "Hiragino Sans", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
 }
@@ -78,6 +78,7 @@ input[type=number] { width: 72px; }
 .row .meta { display: flex; gap: 5px; align-items: center; }
 .pt { font-size: 11px; font-variant-numeric: tabular-nums; padding: 0 5px; border-radius: 4px; border: 1px solid #4a3a66; color: var(--purple); }
 .pt.none { border-style: dashed; color: var(--muted); }
+.row .time.live, .pt.live { color: #11141a; background: var(--accent, #ffcc33); border-radius: 4px; }
 .badge { font-size: 11px; padding: 0 6px; border-radius: 4px; white-space: nowrap; }
 .badge.pending { background: #3a2a10; color: var(--warn); }
 .badge.exempt { background: #262b35; color: var(--muted); }

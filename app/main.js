@@ -993,6 +993,31 @@
     return best;
   }
 
+  /** 拖动标记或精修微调时，列表里对应的时间跟着变；停止后恢复为文档里的值。 */
+  let liveCell = null;
+  function updateLiveList() {
+    const drag = wave.dragPreview();
+    const rf = S.refine;
+    const live = drag || (rf && rf.temp !== null ? {index: rf.index, point: rf.point, ms: rf.temp} : null);
+    const cellOf = (i, p) => {
+      const row = $("list").querySelector(`.row[data-i="${i}"]`);
+      return row && (p === "start" ? row.querySelector(".time") : row.querySelector(`.pt[data-point="${p}"]`));
+    };
+    const label = (p, ms) => (p === "start" ? "" : p === "tail" ? "尾 " : "止 ") + U.formatTime(ms);
+    if (liveCell && (!live || live.index !== liveCell.index || live.point !== liveCell.point)) {
+      const el = cellOf(liveCell.index, liveCell.point);
+      const r = rows()[liveCell.index];
+      if (el && r) { el.classList.remove("live"); el.textContent = label(liveCell.point, pointTime(r, liveCell.point)); }
+      liveCell = null;
+    }
+    if (!live) return;
+    const el = cellOf(live.index, live.point);
+    if (!el) return;
+    el.classList.add("live");
+    el.textContent = label(live.point, live.ms);
+    liveCell = {index: live.index, point: live.point};
+  }
+
   // ---------- 每帧刷新 ----------
   function frame() {
     const pos = hub.position();
@@ -1002,6 +1027,7 @@
     if (hub.isPlaying() && S.mode !== "refine" && !wave.drag) wave.follow(pos);
     wave.draw();
     if (S.snap) {
+      updateLiveList();
       updatePreview(pos);
       const cr = currentRow(pos);
       if (cr !== S.playingRow) {
@@ -1037,10 +1063,18 @@
         setPoint(m.index, m.point, ms);
       }
     },
+    onRowClick: (i, e) => {
+      if (S.editing >= 0) return;
+      clickRow(i, e);
+      scrollToRow(i);
+    },
   });
   $("wave").addEventListener("dblclick", e => {
+    if (S.mode === "tap" || S.mode === "sustain" || S.editing >= 0) return;
     const m = wave._hit(e.offsetX);
-    if (m) enterRefine(m.index, m.point);
+    if (m) { enterRefine(m.index, m.point); return; }
+    const b = wave.blockAt(e.offsetX, e.offsetY);
+    if (b) enterRefine(b.index, "start");
   });
 
   // ---------- 键盘 ----------
@@ -1117,6 +1151,10 @@
         <tr><td colspan="2"><b>精修</b></td></tr>
         ${row(["←", "→"], "移动 10 毫秒（Shift 50 毫秒），停手后自动从新标记前重播")}${row(["Tab"], "在开唱、尾字开唱、唱完之间切换")}
         ${row(["↑", "↓"], "上一句 / 下一句")}${row(["空格"], "暂停 / 继续循环")}${row(["Esc"], "退出")}
+        <tr><td colspan="2"><b>时间轴</b></td></tr>
+        ${row(["拖竖线", "拖块边缘"], "改开唱、尾字开唱或唱完，拖动中列表和预览实时变化，松手记为一步撤销")}
+        ${row(["单击歌词块"], "选中并试听")}${row(["双击歌词块"], "精修这句开唱")}${row(["拖块身", "拖空白"], "平移视图")}
+        ${row(["滚轮"], "缩放（Shift 平移）")}${row(["单击空白"], "定位")}
         <tr><td colspan="2"><b>编辑框</b></td></tr>
         ${row(["Enter"], "保存")}${row(["Shift+Enter"], "在光标处拆句")}${row(["Esc"], "取消")}
       </table>`,
@@ -1130,7 +1168,10 @@
   list.addEventListener("click", e => {
     const el = e.target.closest(".row");
     if (!el || S.editing >= 0) return;
-    const i = Number(el.dataset.i);
+    clickRow(Number(el.dataset.i), e, e.target.closest(".pt")?.dataset.point);
+  });
+  /** 单击一行（列表或歌词轨）：打点模式下从这行重新开始，否则选中并试听。point 为点击的尾/止标签。 */
+  function clickRow(i, e, point) {
     if (e.ctrlKey || e.metaKey) { select(i, {additive: true}); return; }
     if (e.shiftKey) { select(i, {range: true}); return; }
     if (S.mode === "tap" || S.mode === "sustain") {
@@ -1145,14 +1186,12 @@
     }
     if (S.mode === "refine") exitMode();
     select(i, {scroll: false});
-    const chip = e.target.closest(".pt");
-    const t = chip ? pointTime(rows()[i], chip.dataset.point) : null;
-    if (chip && t !== null) hub.play(Math.max(0, t - PREROLL_LISTEN));
+    const t = point ? pointTime(rows()[i], point) : null;
+    if (point && t !== null) hub.play(Math.max(0, t - PREROLL_LISTEN));
     else listenRow(i);
-    const r = rows()[i];
-    const at = chip ? t : r.startMs;
+    const at = point ? t : rows()[i].startMs;
     if (at !== null && at !== undefined) wave.reveal(at, 0.3);
-  });
+  }
   list.addEventListener("dblclick", e => {
     const el = e.target.closest(".row");
     if (!el || S.editing >= 0 || S.mode === "tap" || S.mode === "sustain") return;
