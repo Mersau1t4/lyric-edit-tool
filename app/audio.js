@@ -110,11 +110,15 @@
       this.resume();
       const d = this.main.deck;
       const pos = from === undefined ? d.positionAt() : from;
-      d.pause();
-      d.seek(pos >= this.duration ? 0 : pos);
-      if (this.vocal) { this.vocal.deck.pause(); this.vocal.deck.seek(Math.max(0, d.positionAt() + this.vocalOffset)); }
-      d.play();
-      if (this.vocal) this.vocal.deck.play();
+      const mainStart = pos >= this.duration ? 0 : Math.max(0, pos);
+      const at = this.ctx.currentTime;
+      d.startAt(mainStart, at);
+      if (this.vocal) {
+        // 主轨位置 + 偏移 = 辅轨位置。负位置对应曲首静音，按播放速度换算等待时间。
+        const vocalStart = mainStart + this.vocalOffset;
+        const delaySeconds = Math.max(0, -vocalStart) / (1000 * this.rate);
+        this.vocal.deck.startAt(Math.max(0, vocalStart), at + delaySeconds, this.duration + this.vocalOffset);
+      }
     }
 
     pause() {
