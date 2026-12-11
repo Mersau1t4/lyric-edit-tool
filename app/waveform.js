@@ -5,13 +5,29 @@
  * 歌词轨把每句画成一块：普通行从开唱到下一句开唱，拖音行到唱完，尾段另色。
  * 块的边缘就是标记，拖边缘即改时间；单击块选中试听，拖块身平移视图，按住 Alt 拖块身整句移动。
  * 标记由页面提供：[{index, point: "start"|"tail"|"end", ms, label, state}]
+ * 待打点占位由页面提供：[{from, to, label, first}]，画成虚线框，前一块画到占位框为止。
+ * 已播放部分的波形画在另一张画布上，用 clip-path 露出播放头左侧，每帧不必重绘波形。
  */
 (() => {
   "use strict";
   const BUCKET = 128;
-  const TOP = 20;   // 时间刻度高度
-  const LANE = 30;  // 歌词轨高度
+  const TOP = 24;   // 时间刻度高度
+  const LANE = 40;  // 歌词轨高度
+  const FONT = "'Segoe UI', 'Microsoft YaHei UI', 'Microsoft YaHei', 'PingFang SC', system-ui, sans-serif";
   const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+  /** 选中行在不同模式下的颜色：线、块底、块字。 */
+  const SEL = {
+    browse: ["#ffc83d", "rgba(255,200,61,.17)", "#fff2c8"],
+    tap: ["#ffc83d", "rgba(255,200,61,.17)", "#fff2c8"],
+    sustain: ["#b592ff", "rgba(181,146,255,.22)", "#eadfff"],
+    refine: ["#4fd1e6", "rgba(79,209,230,.2)", "#bff4fc"],
+  };
+  function roundRect(c, x, y, w, h, r) {
+    r = Math.max(0, Math.min(r, w / 2, h / 2));
+    c.beginPath(); c.moveTo(x + r, y);
+    c.arcTo(x + w, y, x + w, y + h, r); c.arcTo(x + w, y + h, x, y + h, r);
+    c.arcTo(x, y + h, x, y, r); c.arcTo(x, y, x + w, y, r); c.closePath();
+  }
 
   /** 多级峰值：第 k 级每格覆盖 BUCKET·2^k 个采样，存最小值和最大值（各声道合并）。 */
   function buildPeaks(buffer) {
@@ -43,9 +59,13 @@
   class Waveform {
     constructor(el, opts) {
       this.el = el;
-      this.o = opts; // {getMarkers, getPosition, getLoop, onSeek, onPick, onDrop, onRowClick, planMove, clampMove, onMove}
+      this.o = opts; // {getMarkers, getPending, getPosition, getLoop, onSeek, onPick, onDrop, onRowClick, planMove, clampMove, onMove}
       this.bg = el.querySelector(".wf-bg");
+      this.played = el.querySelector(".wf-played");
       this.fg = el.querySelector(".wf-fg");
+      this.mode = "browse"; // 页面的模式，决定选中行的颜色
+      this.runs = [];
+      this._cut = null;
       this.peaks = {mix: null, vocal: null};
       this.source = "mix";
       this.vocalOffset = 0;
@@ -66,7 +86,8 @@
 
     resize() {
       const dpr = window.devicePixelRatio || 1;
-      for (const c of [this.bg, this.fg]) {
+      this._cut = null;
+      for (const c of [this.bg, this.played, this.fg]) {
         c.width = Math.max(1, Math.round(this.width * dpr));
         c.height = Math.max(1, Math.round(this.height * dpr));
       }
@@ -116,32 +137,45 @@
     at(px) { return this.start + px * this.msPerPx; }
 
     // ---------- 绘制 ----------
+    /** 背景：时间刻度、网格、歌词轨底色和波形。波形画两份：未播放色在底图，已播放色在 played 画布。 */
     _drawBg() {
-      const ctx = this.bg.getContext("2d"), W = this.width, H = this.height;
-      ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
-      ctx.clearRect(0, 0, W, H);
-      const top = TOP, bottom = H - LANE, mid = top + (bottom - top) / 2, amp = (bottom - top) / 2 - 3;
+      const ctx = this.bg.getContext("2d"), pc = this.played.getContext("2d"), W = this.width, H = this.height;
+      for (const c of [ctx, pc]) { c.setTransform(this.dpr, 0, 0, this.dpr, 0, 0); c.clearRect(0, 0, W, H); }
+      if (!this.duration) return; // 没有音频时只显示空白和提示
+      const bottom = H - LANE, mid = TOP + (bottom - TOP) / 2, amp = (bottom - TOP) / 2 - 8;
+
+      // 时间刻度：标签间隔不少于 90 像素，半格画短刻度。
       const steps = [10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 15000, 30000, 60000];
-      const step = steps.find(s => s / this.msPerPx >= 80) || 60000;
-      ctx.font = "11px system-ui, sans-serif"; ctx.textBaseline = "top";
-      ctx.strokeStyle = "#262c37"; ctx.fillStyle = "#7d8696";
-      ctx.beginPath();
-      for (let t = Math.floor(this.start / step) * step; t <= this.end; t += step) {
-        const x = Math.round(this.x(t)) + 0.5;
-        ctx.moveTo(x, 14); ctx.lineTo(x, H);
-        const label = step >= 1000 ? PageUtil.formatTime(t, 2).slice(0, 5) : step >= 100 ? PageUtil.formatTime(t, 2) : fmt(t);
-        ctx.fillText(label, x + 3, 2);
+      const step = steps.find(v => v / this.msPerPx >= 90) || 60000;
+      ctx.fillStyle = "#0e1116"; ctx.fillRect(0, 0, W, TOP);
+      ctx.fillStyle = "#0c0f14"; ctx.fillRect(0, bottom, W, LANE);
+      ctx.strokeStyle = "#1d222b"; ctx.lineWidth = 1;
+      ctx.beginPath(); ctx.moveTo(0, TOP + 0.5); ctx.lineTo(W, TOP + 0.5); ctx.moveTo(0, bottom + 0.5); ctx.lineTo(W, bottom + 0.5); ctx.stroke();
+      ctx.font = "11px " + FONT; ctx.textBaseline = "alphabetic";
+      const half = step / 2;
+      for (let t = Math.floor(this.start / half) * half; t <= this.end; t += half) {
+        const x = Math.round(this.x(t)) + 0.5, major = Math.round(t / half) % 2 === 0;
+        ctx.strokeStyle = major ? "#2a303b" : "#1a1f27";
+        ctx.beginPath(); ctx.moveTo(x, major ? TOP - 8 : TOP - 4); ctx.lineTo(x, TOP); ctx.stroke();
+        ctx.strokeStyle = major ? "#151920" : "#101318";
+        ctx.beginPath(); ctx.moveTo(x, TOP); ctx.lineTo(x, bottom); ctx.stroke();
+        if (major) {
+          const label = step >= 1000 ? PageUtil.formatTime(t, 2).replace(/\.00$/, "") : step >= 100 ? PageUtil.formatTime(t, 2) : fmt(t);
+          ctx.fillStyle = "#6b7487"; ctx.fillText(label, x + 4, 15);
+        }
       }
-      ctx.stroke();
-      ctx.beginPath(); ctx.moveTo(0, top - 0.5); ctx.lineTo(W, top - 0.5); ctx.stroke();
-      ctx.fillStyle = "#14171d"; ctx.fillRect(0, bottom, W, LANE);
-      ctx.beginPath(); ctx.moveTo(0, bottom + 0.5); ctx.lineTo(W, bottom + 0.5); ctx.stroke();
 
       const pk = (this.source === "vocal" && this.peaks.vocal) || this.peaks.mix;
       if (!pk) return;
       const isVocal = pk === this.peaks.vocal;
       const offset = isVocal ? this.vocalOffset : 0;
-      ctx.fillStyle = isVocal ? "#b48cf0" : "#4c8ad6";
+      const grad = (c, cols) => {
+        const g = c.createLinearGradient(0, mid - amp, 0, mid + amp);
+        g.addColorStop(0, cols[0]); g.addColorStop(0.5, cols[1]); g.addColorStop(1, cols[0]);
+        return g;
+      };
+      ctx.fillStyle = grad(ctx, isVocal ? ["#8a6cc8", "#5e4a8f"] : ["#4a7cc0", "#335b92"]);
+      pc.fillStyle = grad(pc, isVocal ? ["#d2bbff", "#a688f0"] : ["#7fb2f2", "#5a93df"]);
       const spp = this.msPerPx / 1000 * pk.sampleRate;
       let level = null;
       for (const l of pk.levels) if (l.size <= spp) level = l;
@@ -153,13 +187,14 @@
         let lo = 1, hi = -1;
         if (level) {
           const b0 = Math.max(0, Math.floor(s0 / level.size)), b1 = Math.min(level.min.length, Math.ceil(s1 / level.size));
-          for (let b = b0; b < b1; b++) { if (level.min[b] < lo) lo = level.min[b]; if (level.max[b] > hi) hi = level.max[b]; }
+          for (let k = b0; k < b1; k++) { if (level.min[k] < lo) lo = level.min[k]; if (level.max[k] > hi) hi = level.max[k]; }
         } else {
-          for (const d of pk.chans) for (let s = Math.max(0, s0); s < Math.min(pk.length, s1); s++) { const v = d[s]; if (v < lo) lo = v; if (v > hi) hi = v; }
+          for (const d of pk.chans) for (let k = Math.max(0, s0); k < Math.min(pk.length, s1); k++) { const v = d[k]; if (v < lo) lo = v; if (v > hi) hi = v; }
         }
         if (hi < lo) continue;
-        const y0 = mid - hi * amp, y1 = mid - lo * amp;
-        ctx.fillRect(x, y0, 1, Math.max(1, y1 - y0));
+        const y0 = mid - hi * amp, h = Math.max(1, (hi - lo) * amp);
+        ctx.fillRect(x, y0, 1, h);
+        pc.fillRect(x, y0, 1, h);
       }
     }
 
@@ -171,7 +206,7 @@
       return m.ms;
     }
 
-    /** 把标记整理成歌词块，按开唱时间排序。普通行画到下一句开唱，拖音行画到唱完。 */
+    /** 把标记整理成歌词块，按开唱时间排序。普通行画到下一句开唱或待打点占位框，拖音行画到唱完。 */
     _buildBlocks(markers) {
       const byRow = new Map();
       for (const m of markers) {
@@ -185,6 +220,7 @@
       list.forEach((b, k) => {
         let next = this.duration;
         for (let j = k + 1; j < list.length; j++) if (list[j].start > b.start) { next = list[j].start; break; }
+        for (const r of this.runs) if (r.from > b.start && r.from < next) next = r.from;
         b.to = b.end !== null && b.end > b.start ? b.end : Math.max(next, b.start);
         b.order = k;
       });
@@ -192,37 +228,60 @@
     }
 
     _drawLane(ctx, W, H) {
-      const y = H - LANE + 4, h = LANE - 8;
-      ctx.font = "12px system-ui, sans-serif"; ctx.textBaseline = "middle";
+      const y = H - LANE + 7, h = LANE - 14;
+      const [selLine, selFill, selText] = SEL[this.mode] || SEL.browse;
+      ctx.font = "12px " + FONT; ctx.textBaseline = "middle";
+
+      // 待打点占位
+      for (const r of this.runs) {
+        const x0 = Math.max(-4, this.x(r.from) + 3), x1 = Math.min(W + 4, this.x(r.to) - 3);
+        if (x1 - x0 < 6) continue;
+        ctx.setLineDash([4, 4]); ctx.strokeStyle = "rgba(245,165,36,.5)"; ctx.lineWidth = 1;
+        roundRect(ctx, x0 + 0.5, y + 0.5, x1 - x0 - 1, h - 1, 5); ctx.stroke(); ctx.setLineDash([]);
+        const tx = Math.max(x0, 0) + 9, room = Math.min(x1, W) - tx - 4;
+        if (room > 12) {
+          ctx.save(); ctx.beginPath(); ctx.rect(tx, y, room, h); ctx.clip();
+          ctx.fillStyle = "rgba(245,165,36,.85)"; ctx.fillText(r.label, tx, y + h / 2 + 1);
+          ctx.restore();
+        }
+      }
+
       // 选中和多选的块最后画，压在别的块上面。
       const rank = b => (b.state === "selected" ? 2 : b.state === "multi" ? 1 : 0);
       const drawn = [...this.blocks].sort((a, b) => rank(a) - rank(b));
       for (const b of drawn) {
-        const x0 = this.x(b.start), x1 = this.x(b.to);
+        const x0 = this.x(b.start) + 1, x1 = this.x(b.to) - 1;
         if (x1 < 0 || x0 > W) continue;
-        const w = Math.max(2, x1 - x0);
-        const base = b.state === "selected" ? "#7a6420" : b.state === "conflict" ? "#6e2a2a" : b.state === "multi" ? "#5c5230"
-          : b.order % 2 ? "#26364f" : "#2e4466";
-        ctx.fillStyle = base;
-        ctx.fillRect(x0, y, w, h);
+        const w = Math.max(3, x1 - x0);
+        const sel = b.state === "selected", conflict = b.state === "conflict", multi = b.state === "multi";
+        ctx.fillStyle = sel ? selFill : conflict ? "rgba(255,100,100,.18)" : multi ? "rgba(255,200,61,.11)" : "#1f2a3d";
+        roundRect(ctx, x0, y, w, h, 5); ctx.fill();
         if (b.tail !== null && b.tail > b.start && b.tail < b.to) {
-          const xt = this.x(b.tail);
-          ctx.fillStyle = b.state === "selected" ? "#8a5fd0" : "#5a3f8c";
-          ctx.fillRect(xt, y, x1 - xt, h);
+          ctx.save(); roundRect(ctx, x0, y, w, h, 5); ctx.clip();
+          ctx.fillStyle = "rgba(181,146,255,.3)"; ctx.fillRect(this.x(b.tail), y, x1 - this.x(b.tail), h);
+          ctx.restore();
         }
-        ctx.strokeStyle = b.state === "selected" ? "#ffcc33" : b.state === "conflict" ? "#ff6b6b" : "rgba(228,232,238,0.35)";
-        ctx.lineWidth = b.state === "selected" ? 1.5 : 1;
-        ctx.strokeRect(Math.round(x0) + 0.5, y + 0.5, Math.max(1, Math.round(w) - 1), h - 1);
+        ctx.strokeStyle = sel ? selLine : conflict ? "rgba(255,100,100,.6)" : multi ? "rgba(255,200,61,.5)" : "#2d3d58";
+        ctx.lineWidth = sel ? 1.5 : 1;
+        roundRect(ctx, x0 + 0.5, y + 0.5, w - 1, h - 1, 5); ctx.stroke();
         // 文字贴住可见部分的左侧，超出块宽的部分裁掉。
-        const tx = Math.max(x0, 0) + 5, room = Math.min(x1, W) - tx - 3;
+        const tx = Math.max(x0, 0) + 8, room = Math.min(x1, W) - tx - 5;
         if (room > 8) {
-          ctx.save();
-          ctx.beginPath(); ctx.rect(tx, y, room, h); ctx.clip();
-          ctx.fillStyle = b.state === "selected" ? "#fff4cc" : "#e4e8ee";
-          ctx.fillText(`${b.index + 1} ${b.label}`, tx, y + h / 2 + 1);
+          ctx.save(); ctx.beginPath(); ctx.rect(tx, y, room, h); ctx.clip();
+          ctx.fillStyle = sel ? selText : conflict ? "#ffb3b3" : "#c8d3e6";
+          ctx.fillText(`${b.index + 1}  ${b.label}`, tx, y + h / 2 + 1);
           ctx.restore();
         }
       }
+    }
+
+    /** 时间小标签（拖动标记、整句移动时显示）。 */
+    _tag(ctx, x, y, text, bg, ink, W) {
+      ctx.font = "600 11px " + FONT; ctx.textBaseline = "middle";
+      const w = ctx.measureText(text).width + 10;
+      const bx = clamp(x, 1, W - w - 1);
+      ctx.fillStyle = bg; roundRect(ctx, bx, y, w, 17, 4); ctx.fill();
+      ctx.fillStyle = ink; ctx.fillText(text, bx + 5, y + 9);
     }
 
     draw() {
@@ -232,64 +291,75 @@
       ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
       ctx.clearRect(0, 0, W, H);
       const markers = this.o.getMarkers();
+      this.runs = this.o.getPending ? this.o.getPending() : [];
       this.blocks = this._buildBlocks(markers);
+      const bottom = H - LANE;
+      const [selLine] = SEL[this.mode] || SEL.browse;
 
+      // 精修循环
       const loop = this.o.getLoop();
       if (loop) {
-        ctx.fillStyle = "rgba(255, 196, 0, 0.10)";
-        ctx.fillRect(this.x(loop.start), TOP, (loop.end - loop.start) / this.msPerPx, H - TOP - LANE);
+        const l = this.x(loop.start), r = this.x(loop.end);
+        ctx.fillStyle = "rgba(79,209,230,.07)"; ctx.fillRect(l, TOP, r - l, H - TOP);
+        ctx.strokeStyle = "rgba(79,209,230,.38)"; ctx.lineWidth = 1; ctx.setLineDash([3, 3]);
+        ctx.beginPath(); ctx.moveTo(Math.round(l) + 0.5, TOP); ctx.lineTo(Math.round(l) + 0.5, H); ctx.moveTo(Math.round(r) - 0.5, TOP); ctx.lineTo(Math.round(r) - 0.5, H); ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.font = "11px " + FONT; ctx.textBaseline = "alphabetic"; ctx.fillStyle = "rgba(79,209,230,.85)";
+        ctx.fillText("循环", l + 6, TOP + 14);
       }
 
       this._drawLane(ctx, W, H);
 
+      // 标记线：开唱白色带三角把手，尾字开唱紫色虚线，唱完紫色实线。
+      ctx.font = "11px " + FONT; ctx.textBaseline = "alphabetic";
       for (const m of markers) {
         const dragging = this.drag && ((this.drag.kind === "marker" && this.drag.m.index === m.index && this.drag.m.point === m.point)
           || (this.drag.kind === "move" && this.drag.indices.has(m.index)));
         const x = this.x(this._liveMs(m));
-        if (x < -2 || x > W + 2) continue;
-        const color = m.state === "selected" ? "#ffcc33" : m.state === "conflict" ? "#ff6b6b" : m.state === "multi" ? "#ffe08a" : "rgba(228,232,238,0.7)";
-        ctx.strokeStyle = color;
-        ctx.lineWidth = m.state === "selected" || dragging ? 2 : 1;
-        if (m.point === "tail") ctx.setLineDash([5, 3]);
-        if (m.point === "end") ctx.setLineDash([2, 3]);
+        if (x < -6 || x > W + 6) continue;
+        const sel = m.state === "selected";
+        const base = m.point === "start" ? "rgba(255,255,255,.78)" : "#b592ff";
+        const color = m.state === "conflict" ? "#ff6464" : sel ? selLine : m.state === "multi" ? "#ffe08a" : base;
+        ctx.strokeStyle = color; ctx.fillStyle = color;
+        ctx.lineWidth = sel || dragging ? 2 : 1;
+        if (m.point === "tail") ctx.setLineDash([4, 3]);
         const xs = Math.round(x) + 0.5;
         ctx.beginPath(); ctx.moveTo(xs, TOP); ctx.lineTo(xs, H); ctx.stroke();
         ctx.setLineDash([]);
+        if (m.point === "start") {
+          ctx.beginPath(); ctx.moveTo(xs - 4, TOP); ctx.lineTo(xs + 4, TOP); ctx.lineTo(xs, TOP + 6); ctx.closePath(); ctx.fill();
+        } else {
+          ctx.fillText(m.point === "tail" ? "尾" : "止", xs + 4, TOP + 14);
+        }
       }
 
       if (this.drag && this.drag.kind === "marker" && this.drag.moved) {
-        ctx.font = "11px system-ui, sans-serif"; ctx.textBaseline = "top";
-        const x = this.x(this.drag.ms), label = fmt(this.drag.ms);
-        const w = ctx.measureText(label).width + 8;
-        ctx.fillStyle = "#ffcc33"; ctx.fillRect(x + 2, H - LANE - 20, w, 16);
-        ctx.fillStyle = "#11141a"; ctx.fillText(label, x + 6, H - LANE - 18);
+        this._tag(ctx, this.x(this.drag.ms) + 4, bottom - 22, fmt(this.drag.ms), "#ffc83d", "#1a1405", W);
       }
       if (this.drag && this.drag.kind === "move" && this.drag.moved) {
-        ctx.font = "11px system-ui, sans-serif"; ctx.textBaseline = "top";
         const d = this.drag, first = this.blocks.find(b => d.indices.has(b.index));
         const sign = d.delta > 0 ? "+" : d.delta < 0 ? "−" : "±";
-        const label = `${sign}${Math.abs(d.delta)} 毫秒${d.blocked ? "（碰到相邻句）" : ""}`;
-        const x = first ? this.x(first.start) : 0, w = ctx.measureText(label).width + 8;
-        ctx.fillStyle = d.blocked ? "#f0a030" : "#ffcc33"; ctx.fillRect(x + 2, H - LANE - 20, w, 16);
-        ctx.fillStyle = "#11141a"; ctx.fillText(label, x + 6, H - LANE - 18);
+        this._tag(ctx, (first ? this.x(first.start) : 0) + 4, bottom - 22, `${sign}${Math.abs(d.delta)} 毫秒${d.blocked ? "（碰到相邻句）" : ""}`,
+          d.blocked ? "#f5a524" : "#ffc83d", "#1a1405", W);
       }
 
+      // 播放头：红线加时间牌，拖时间牌即拖播放头。已播放的波形用 clip-path 露出。
       const head = this.headPreview();
-      const px = this.x(head ?? this.o.getPosition());
-      if (px >= -6 && px <= W + 6) {
-        const color = head !== null ? "#ffcc33" : "#ff5a5a";
+      const pos = head ?? this.o.getPosition();
+      const px = this.x(pos);
+      const cut = this.duration ? Math.round(clamp(this.x(this.o.getPosition()), 0, W)) : 0;
+      if (cut !== this._cut) { this.played.style.clipPath = `inset(0 ${W - cut}px 0 0)`; this._cut = cut; }
+      if (this.duration && px >= -40 && px <= W + 40) {
+        const color = head !== null ? "#ffc83d" : "#ff5a5a";
+        const xs = Math.round(px) + 0.5;
         ctx.strokeStyle = color; ctx.lineWidth = head !== null ? 2 : 1.5;
-        ctx.beginPath(); ctx.moveTo(px, 0); ctx.lineTo(px, H); ctx.stroke();
-        // 顶部的把手：在时间刻度里按住就能拖。
-        ctx.fillStyle = color;
-        ctx.beginPath(); ctx.moveTo(px - 6, 0); ctx.lineTo(px + 6, 0); ctx.lineTo(px + 6, 8); ctx.lineTo(px, 14); ctx.lineTo(px - 6, 8); ctx.closePath(); ctx.fill();
-        if (head !== null) {
-          ctx.font = "11px system-ui, sans-serif"; ctx.textBaseline = "top";
-          const label = fmt(head), w = ctx.measureText(label).width + 8;
-          const bx = px + 8 + w > W ? px - 8 - w : px + 8;
-          ctx.fillStyle = "#ffcc33"; ctx.fillRect(bx, 2, w, 16);
-          ctx.fillStyle = "#11141a"; ctx.fillText(label, bx + 4, 4);
-        }
+        ctx.beginPath(); ctx.moveTo(xs, 0); ctx.lineTo(xs, H); ctx.stroke();
+        ctx.font = "600 11px " + FONT; ctx.textBaseline = "middle";
+        const label = fmt(pos), w = Math.max(68, ctx.measureText(label).width + 12);
+        const bx = clamp(xs - w / 2, 1, W - w - 1);
+        ctx.fillStyle = color; roundRect(ctx, bx, 3, w, 17, 4); ctx.fill();
+        ctx.fillStyle = head !== null ? "#1a1405" : "#fff"; ctx.textAlign = "center";
+        ctx.fillText(label, bx + w / 2, 12); ctx.textAlign = "left";
       }
     }
 
@@ -321,11 +391,11 @@
       return best;
     }
 
-    /** 是否按在播放线上：时间刻度里的把手总能按到；其他地方要比最近的标记更近，重合时让给标记。 */
+    /** 是否按在播放线上：时间刻度里的时间牌总能按到；其他地方要比最近的标记更近，重合时让给标记。 */
     _headHit(px, py) {
       if (!this.duration) return false;
       const d = Math.abs(this.x(this.o.getPosition()) - px);
-      if (d > (py < TOP ? 8 : 5)) return false;
+      if (d > (py < TOP ? 36 : 5)) return false;
       if (py < TOP) return true;
       const m = this._hit(px);
       return !m || d < Math.abs(this.x(m.ms) - px);
@@ -341,7 +411,10 @@
         if (t < b.start || t > b.to) continue;
         if (!best || rank(b) > rank(best) || (rank(b) === rank(best) && b.order > best.order)) best = b;
       }
-      return best;
+      if (best) return best;
+      // 待打点占位：单击选中其中第一行。
+      const r = this.runs.find(x => t >= x.from && t <= x.to);
+      return r ? {index: r.first, start: r.from, to: r.to, order: -1, state: "", pending: true} : null;
     }
 
     _bind() {

@@ -29,6 +29,8 @@
     justInserted: -1,
     dirty: false,
     playingRow: -1,
+    filter: "all",       // 列表筛选：all | pending | conflict
+    runs: [],            // 待打点占位（时间轴歌词轨用）
     settings: {comp: 0, preview: "fade", fadeMs: 200, clickOn: true},
   };
 
@@ -39,11 +41,11 @@
   // ---------- 提示 ----------
   let msgTimer = 0;
   function say(text, err = false) {
-    const m = $("message");
+    const m = $("message"), box = m.parentElement;
     m.textContent = text;
-    m.classList.toggle("err", err);
+    box.classList.toggle("err", err);
     clearTimeout(msgTimer);
-    msgTimer = setTimeout(() => { m.textContent = ""; }, 5000);
+    msgTimer = setTimeout(() => box.classList.remove("err"), 6000);
   }
 
   // ---------- 对话框 ----------
@@ -81,6 +83,7 @@
     S.session = LyricEditor.create(document, {durationMs: hub.duration || Infinity});
     S.sel = 0;
     S.multi.clear();
+    S.filter = "all";
     refresh();
     render();
   }
@@ -140,6 +143,32 @@
       if (r.tail?.endMs != null) out.push({index: i, point: "end", ms: r.tail.endMs, state});
     });
     S.markers = out;
+    S.runs = pendingRuns();
+  }
+
+  /**
+   * 待打点占位：连续的待打点行合成一段，放在前后两句已知时间之间。
+   * 前一句有唱完点就从唱完开始，否则从前一句开唱后至多 4 秒开始。
+   */
+  function pendingRuns() {
+    const rs = rows(), out = [];
+    const timed = i => !rs[i].exempt && rs[i].startMs !== null;
+    let i = 0;
+    while (i < rs.length) {
+      if (rs[i].exempt || rs[i].startMs !== null) { i++; continue; }
+      const lines = [];
+      let j = i;
+      for (; j < rs.length && !timed(j); j++) if (!rs[j].exempt) lines.push(j);
+      let p = i - 1;
+      while (p >= 0 && !timed(p)) p--;
+      const prev = p >= 0 ? rs[p] : null, next = j < rs.length ? rs[j] : null;
+      const to = next ? next.startMs : hub.duration;
+      let from = 0;
+      if (prev) from = prev.tail?.endMs ?? prev.startMs + Math.min(4000, Math.max(0, ((next?.startMs ?? prev.startMs + 8000) - prev.startMs) / 2));
+      if (to && to - from > 50) out.push({from, to, first: lines[0], label: `${U.compactLines(lines.map(k => k + 1))} 待打点`});
+      i = j;
+    }
+    return out;
   }
 
   /** 精修中尚未提交的时间，叠加到标记上显示。 */
@@ -208,17 +237,72 @@
     renderTools();
     renderCounts();
     renderMode();
-    $("fileInfo").textContent = [hub.main && `音频：${hub.main.name}`, S.lyricsName && `歌词：${S.lyricsName}`].filter(Boolean).join("　");
+    renderFiles();
+  }
+
+  /** 顶栏的文件、进度，以及没有歌词时的空状态。 */
+  function renderFiles() {
+    const a = hub.main, has = !!(a || S.snap);
+    $("noFiles").hidden = has;
+    $("openAudio").hidden = $("openLyrics").hidden = !has;
+    $("openAudio").classList.toggle("empty", !a);
+    $("audioName").textContent = a ? a.name : "打开音频";
+    // 浏览器解码时会重采样到声卡的采样率，拿不到文件本身的采样率，所以只显示时长和大小。
+    $("audioMeta").textContent = a ? `${U.formatTime(hub.duration).slice(0, 5)} · ${(a.size / 1048576).toFixed(1)} MB` : "";
+    $("openLyrics").classList.toggle("empty", !S.snap);
+    $("lyricsName").textContent = S.snap ? (S.lyricsName || "未命名歌词") : "打开歌词";
+    $("lyricsMeta").textContent = S.snap ? `${rows().length} 行` : "";
+    const empty = !S.snap;
+    for (const id of ["lyricsHead", "cols", "list", "rowTools"]) $(id).hidden = empty;
+    $("emptyHint").hidden = !empty;
+    $("progress").hidden = empty;
+    $("screenEmpty").hidden = !empty;
+    $("nextBox").hidden = empty;
+    $("waveEmpty").hidden = !!a;
+    if (empty) renderEmptyState();
+  }
+
+  const ago = t => {
+    const m = Math.round((Date.now() - t) / 60000);
+    return m < 1 ? "刚刚" : m < 60 ? `${m} 分钟前` : m < 1440 ? `${Math.round(m / 60)} 小时前` : `${Math.round(m / 1440)} 天前`;
+  };
+  function renderEmptyState() {
+    const a = hub.main;
+    $("slotAudio").classList.toggle("loaded", !!a);
+    $("slotAudioText").textContent = a ? `已载入 ${a.name}` : "MP3 · WAV · FLAC · M4A 等";
+    const d = loadDraft();
+    const same = a && d?.audio?.name === a.name && d?.audio?.size === a.size;
+    const show = !!(d?.document?.rows?.length && !same);
+    $("draftCard").hidden = !show;
+    if (!show) return;
+    const total = d.document.rows.filter(r => !r.exempt).length;
+    let pend = total;
+    try { pend = LyricLrc.inspect(d.document).pending.length; } catch { /* 草稿损坏时按全部待打点显示 */ }
+    const done = total - pend;
+    $("draftName").textContent = d.audio?.name || "未知音频";
+    $("draftInfo").textContent = `已校 ${done} / ${total} · ${ago(d.savedAt)}`;
+    $("draftBar").style.width = `${total ? done / total * 100 : 0}%`;
   }
 
   function renderCounts() {
-    const p = S.issues.pending.length, c = S.issues.conflicts.length ? new Set(S.issues.conflicts.map(x => x.line)).size : 0;
-    $("pendingBtn").hidden = !p;
-    $("pendingBtn").querySelector("b").textContent = p;
-    $("conflictBtn").hidden = !c;
-    $("conflictBtn").querySelector("b").textContent = c;
+    const pend = S.issues.pending.length;
+    const conf = S.issues.conflicts.length ? new Set(S.issues.conflicts.map(x => x.line)).size : 0;
+    const total = rows().filter(r => !r.exempt).length, done = total - pend;
+    $("doneText").innerHTML = `${done}<span class="muted"> / ${total}</span>`;
+    $("doneBar").style.width = total ? `${done / total * 100}%` : "0";
+    $("pendBar").style.width = total ? `${pend / total * 100}%` : "0";
+    $("pendingBtn").hidden = !pend;
+    $("pendingBtn").querySelector("b").textContent = pend;
+    $("conflictBtn").hidden = !conf;
+    $("conflictBtn").querySelector("b").textContent = conf;
+    $("readyChip").hidden = !!(pend || conf || !total);
     const n = rows().length;
     $("lyricsCount").textContent = n ? `${n} 行` : "";
+    $("fAll").textContent = n;
+    $("fPend").textContent = pend;
+    $("fConf").textContent = conf;
+    $("fPend").style.color = pend ? "var(--warn)" : "var(--muted)";
+    $("fConf").style.color = conf ? "var(--danger)" : "var(--muted)";
   }
 
   function renderTools() {
@@ -231,36 +315,103 @@
       if (["tailLeft", "tailRight", "untail"].includes(op)) ok = has && !!row.tail;
       b.disabled = !ok;
     }
+    const idx = selectedIndices();
+    $("rowWho").innerHTML = !has ? "" : idx.length > 1
+      ? `第 <b class="num">${U.compactLines(idx.map(i => i + 1))}</b> 行`
+      : `第 <b class="num">${S.sel + 1}</b> 行`;
     const exemptBtn = $("rowTools").querySelector('[data-op="exempt"]');
-    exemptBtn.textContent = has && selectedIndices().every(i => rows()[i].exempt) ? "恢复打点" : "无需打点";
+    exemptBtn.textContent = has && idx.every(i => rows()[i].exempt) ? "恢复打点" : "无需打点";
     $("exportBtn").disabled = !S.snap;
+    $("undoBtn").disabled = $("redoBtn").disabled = !S.snap;
   }
 
-  const MODE_TEXT = {browse: "浏览", tap: "打点", sustain: "拖音模式", refine: "精修"};
-  const MODE_HINT = {
-    browse: "空格 播放/暂停 · 单击 试听 · 双击 精修 · ↑↓ 选行 · ←→ 快退/快进 · T 打点 · Y 拖音模式 · F2 编辑 · ? 全部快捷键",
-    tap: "空格 打点 · ↓ 跳过本句 · Backspace 撤销 · Enter 播放/暂停 · Esc 退出",
-    sustain: "空格 依次打 开唱→尾字开唱→唱完 · → 跳过本句尾部 · ↓ 跳过本句 · Backspace 撤销 · Enter 播放/暂停 · Esc 退出",
-    refine: "←→ 移动 10 毫秒 · Shift+←→ 50 毫秒 · Tab 切换开唱/尾字/唱完 · ↑↓ 上下句 · 空格 暂停/继续 · Esc 退出",
+  const MODE_KEYS = {
+    browse: [["空格", "播放/暂停"], ["T", "打点"], ["Y", "拖音打点"], ["F2", "编辑"], ["?", "全部快捷键"]],
+    tap: [["空格", "记录开唱"], ["↓", "跳过本句"], ["Backspace", "撤销上一点"], ["Enter", "播放/暂停"], ["Esc", "退出"]],
+    sustain: [["空格", "依次记录"], ["→", "跳过尾部"], ["↓", "跳过本句"], ["Backspace", "撤销上一点"], ["Enter", "播放/暂停"]],
+    refine: [["← →", "±10 毫秒"], ["Shift ← →", "±50 毫秒"], ["Tab", "切换标记"], ["↑ ↓", "上下句"], ["Esc", "退出"]],
   };
+  const kbdHtml = keys => keys.split(" ").map(k => `<kbd>${esc(k)}</kbd>`).join("");
   function renderMode() {
-    const b = $("modeBadge");
-    b.dataset.mode = S.mode;
-    let text = MODE_TEXT[S.mode];
-    if (S.mode === "refine" && S.refine) text += ` · 第 ${S.refine.index + 1} 行${POINT_NAME[S.refine.point]}`;
-    b.textContent = text;
-    $("hint").textContent = MODE_HINT[S.mode];
-    $("tapBtn").textContent = S.mode === "tap" ? "退出打点" : "打点";
-    $("sustainBtn").textContent = S.mode === "sustain" ? "退出拖音模式" : "拖音模式";
+    document.body.dataset.mode = S.mode;
+    for (const b of $("modeSeg").children) b.classList.toggle("on", b.dataset.mode === S.mode);
+    $("hint").innerHTML = MODE_KEYS[S.mode].map(([k, v]) => `<span class="k">${kbdHtml(k)}${esc(v)}</span>`).join("");
+    $("legendLoop").hidden = S.mode !== "refine";
+    wave.mode = S.mode;
+    renderModebar();
+    renderRefineCard();
+  }
+
+  /** 歌词面板顶部的模式提示条。 */
+  function renderModebar() {
+    const mb = $("modebar");
+    mb.className = "modebar " + S.mode;
+    if (S.mode === "browse" || !S.snap) { mb.hidden = true; return; }
+    mb.hidden = false;
+    const c = S.snap.cursor;
+    const keys = list => `<span class="spacer"></span><span class="keys">${list.map(([k, v]) => `${kbdHtml(k)} ${esc(v)}`).join(" · ")}</span>`;
+    const at = c && c.index >= 0 ? `第 ${c.index + 1} 行` : "已到最后一句";
+    if (S.mode === "tap") {
+      mb.innerHTML = `<span class="t">打点</span><span class="muted">${at}</span>` + keys([["空格", "记录"], ["↓", "跳过本句"], ["Esc", "退出"]]);
+    } else if (S.mode === "sustain") {
+      const order = ["start", "tail", "end"], now = order.indexOf(c?.point || "start");
+      const steps = order.map((p, k) => `<span class="step ${k < now ? "done" : k === now ? "now" : ""}">${k === now ? `<span class="n">${k + 1}</span>` : ""}${POINT_NAME[p]}</span>`)
+        .join('<span class="arrow">›</span>');
+      mb.innerHTML = `<span class="t">拖音打点</span><span class="muted">${at}</span><div class="steps">${steps}</div>`
+        + keys([["空格", "记录"], ["→", "跳过尾部"], ["↓", "跳过本句"], ["Esc", "退出"]]);
+    } else if (S.mode === "refine" && S.refine) {
+      const rf = S.refine, [a, b] = loopFor(rf.point, refineTime());
+      mb.innerHTML = `<span class="t">精修</span><span class="muted">第 ${rf.index + 1} 行 · ${POINT_NAME[rf.point]} · 循环 ${U.formatTime(a)} – ${U.formatTime(b)}</span>`
+        + keys([["← →", "±10 毫秒"], ["Shift", "±50"], ["Tab", "切换标记"], ["Esc", "退出"]]);
+    }
+  }
+
+  /** 侧栏的精修卡：只在精修时显示。 */
+  function renderRefineCard() {
+    const card = $("refineCard"), rf = S.refine;
+    card.hidden = !(S.mode === "refine" && rf);
+    if (card.hidden) return;
+    const r = rows()[rf.index];
+    $("refRow").textContent = `第 ${rf.index + 1} 行`;
+    for (const b of $("refWhich").children) {
+      b.classList.toggle("on", b.dataset.point === rf.point);
+      b.disabled = pointTime(r, b.dataset.point) === null;
+    }
+    updateRefineCard();
+  }
+  function updateRefineCard() {
+    const rf = S.refine;
+    if (!rf || $("refineCard").hidden) return;
+    const t = refineTime(), d = Math.round(t - rf.orig);
+    const time = U.formatTime(t, 3);
+    if ($("refTime").textContent !== time) $("refTime").textContent = time;
+    $("refDelta").hidden = !d;
+    $("refDelta").textContent = `${d > 0 ? "+" : "−"}${Math.abs(d)} 毫秒`;
+    $("refOrig").textContent = `原 ${U.formatTime(rf.orig)}`;
+  }
+
+  const CONFLICT_SHORT = {"line-order": "早于上句", "overlap": "压到上句", "tail-order": "顺序不对", "out-of-range": "超出音频"};
+  const ptHtml = (p, t) => `<i>${p === "tail" ? "尾" : "止"}</i> ${U.formatTime(t)}`;
+
+  /** 当前筛选下要显示的行。 */
+  function rowFilter() {
+    if (S.filter === "pending") { const set = new Set(S.issues.pending); return i => set.has(i + 1); }
+    if (S.filter === "conflict") return i => S.conflictLines.has(i + 1);
+    return () => true;
   }
 
   function renderList() {
     const list = $("list");
-    $("emptyHint").hidden = !!(S.snap && rows().length);
+    // 筛到的行都处理完了，就回到全部。
+    if (S.filter === "pending" && !S.issues.pending.length) S.filter = "all";
+    if (S.filter === "conflict" && !S.issues.conflicts.length) S.filter = "all";
+    for (const b of $("filterSeg").children) b.classList.toggle("on", b.dataset.filter === S.filter);
+    const show = rowFilter();
     const frag = document.createDocumentFragment();
     const cursor = S.snap && (S.mode === "tap" || S.mode === "sustain") ? S.snap.cursor : null;
     const pending = new Set(S.issues.pending);
     rows().forEach((r, i) => {
+      if (!show(i) && i !== S.editing) return;
       const line = i + 1;
       const el = document.createElement("div");
       el.className = "row";
@@ -288,30 +439,33 @@
         text.innerHTML = `${esc(r.text.slice(0, r.tail.index))}<span class="split"></span><span class="tail">${esc(r.text.slice(r.tail.index))}</span>`;
       } else text.textContent = r.text;
       text.title = r.text;
-      const meta = document.createElement("span"); meta.className = "meta";
+      const sus = document.createElement("span"); sus.className = "sus";
       if (r.tail && !r.exempt) {
         for (const p of ["tail", "end"]) {
           const t = pointTime(r, p);
           const chip = document.createElement("span");
           chip.className = "pt" + (t === null ? " none" : "");
           chip.dataset.point = p;
-          chip.textContent = `${p === "tail" ? "尾" : "止"} ${U.formatTime(t)}`;
+          chip.innerHTML = ptHtml(p, t);
           chip.title = `${POINT_NAME[p]}（双击精修）`;
-          meta.append(chip);
+          sus.append(chip);
         }
       }
-      const badge = (cls, txt, title) => { const b = document.createElement("span"); b.className = "badge " + cls; b.textContent = txt; if (title) b.title = title; meta.append(b); };
-      if (cursor && cursor.index === i) badge("cursor", "● " + POINT_NAME[cursor.point || "start"]);
-      if (r.exempt) badge("exempt", "无需打点");
-      else if (pending.has(line)) badge("pending", "待打点");
-      if (S.conflictLines.has(line)) badge("conflict", "冲突", S.conflictLines.get(line).map(U.conflictText).join("；"));
-      el.append(no, time, text, meta);
+      const st = document.createElement("span"); st.className = "st";
+      const tag = (cls, txt, title) => { const b = document.createElement("span"); b.className = "tag " + cls; b.textContent = txt; if (title) b.title = title; st.append(b); };
+      const codes = S.conflictLines.get(line);
+      if (cursor && cursor.index === i) tag("cursor" + (S.mode === "sustain" ? " sustain" : ""), "● " + POINT_NAME[cursor.point || "start"]);
+      else if (codes) tag("conflict", CONFLICT_SHORT[codes[0]] || "冲突", codes.map(U.conflictText).join("；"));
+      else if (r.exempt) tag("exempt", "无需打点");
+      else if (pending.has(line)) tag("pending", "待打点");
+      el.append(no, time, text, sus, st);
       frag.append(el);
     });
     // 编辑中重绘时保留已输入的内容和光标。
     const old = list.querySelector(`.row[data-i="${S.editing}"] .row-edit`);
     const kept = old && {t: old.querySelector(".t").value, x: old.querySelector(".x").value, pos: old.querySelector(".x").selectionStart, focus: document.activeElement?.className};
     list.replaceChildren(frag);
+    S.playedFor = -2; // 让下一帧重新标出已唱过的行
     const box = list.querySelector(".row-edit");
     if (box) {
       const x = box.querySelector(".x");
@@ -539,6 +693,7 @@
     if (!S.session || !needAudio()) return;
     if (S.mode === kind) { exitMode(); return; }
     exitMode();
+    S.filter = "all";
     const start = Math.max(0, S.sel);
     S.session.begin(start, kind === "sustain" ? "sustain" : "normal");
     refresh();
@@ -550,7 +705,7 @@
     hub.resume();
     hub.play(Math.max(0, anchor - PREROLL_TAP));
     render();
-    say(kind === "sustain" ? "拖音模式：每句敲三下——开唱、尾字开唱、唱完" : "打点模式：听到每句起音敲空格");
+    say(kind === "sustain" ? "拖音打点：每句敲三下——开唱、尾字开唱、唱完" : "打点：听到每句起音敲空格");
   }
 
   function tap(e) {
@@ -606,7 +761,7 @@
     if (S.mode !== "browse" && S.mode !== "refine") exitMode();
     commitNudge();
     S.mode = "refine";
-    S.refine = {index: i, point, temp: null, timer: 0};
+    S.refine = {index: i, point, temp: null, timer: 0, orig: t};
     select(i);
     const [a, b] = loopFor(point, t);
     wave.zoomTo(Math.max(0, a - 1500), Math.min(hub.duration, b + 1500));
@@ -865,6 +1020,7 @@
     try { await hub.loadVocal(file); } catch { say(`无法解码 ${file.name}`, true); return; }
     wave.setBuffer("vocal", hub.vocal.buffer);
     $("vocalName").textContent = file.name;
+    $("vocalName").title = file.name;
     $("vocalRemove").hidden = false;
     $("vocalControls").hidden = false;
     hub.setBalance(Number($("balance").value) / 100);
@@ -986,7 +1142,7 @@
     const sub = $("subtitle");
     if (p.html !== lastPreview) { sub.innerHTML = p.html; lastPreview = p.html; }
     sub.style.opacity = p.opacity;
-    const next = p.next ? "下一句：" + p.next : "";
+    const next = p.next || "";
     if ($("nextLine").textContent !== next) $("nextLine").textContent = next;
   }
 
@@ -1013,38 +1169,54 @@
       const row = $("list").querySelector(`.row[data-i="${i}"]`);
       return row && (p === "start" ? row.querySelector(".time") : row.querySelector(`.pt[data-point="${p}"]`));
     };
-    const label = (key, ms) => { const p = key.split(":")[1]; return (p === "start" ? "" : p === "tail" ? "尾 " : "止 ") + U.formatTime(ms); };
+    const put = (el, key, ms) => {
+      const p = key.split(":")[1];
+      if (p === "start") { const t = U.formatTime(ms); if (el.textContent !== t) el.textContent = t; }
+      else { const h = ptHtml(p, ms); if (el.innerHTML !== h) el.innerHTML = h; }
+    };
     for (const key of liveCells.keys()) {
       if (live.has(key)) continue;
       const el = cellOf(key), r = rows()[Number(key.split(":")[0])];
-      if (el && r) { el.classList.remove("live"); el.textContent = label(key, pointTime(r, key.split(":")[1])); }
+      if (el && r) { el.classList.remove("live"); put(el, key, pointTime(r, key.split(":")[1])); }
     }
     for (const [key, ms] of live) {
-      const el = cellOf(key), text = label(key, ms);
+      const el = cellOf(key);
       if (!el) continue;
       el.classList.add("live");
-      if (el.textContent !== text) el.textContent = text;
+      put(el, key, ms);
     }
     liveCells = live;
   }
 
   // ---------- 每帧刷新 ----------
+  const ICON_PLAY = '<svg viewBox="0 0 16 16"><path d="M4 2.5v11l9.5-5.5z"/></svg>';
+  const ICON_PAUSE = '<svg viewBox="0 0 16 16"><rect x="3.5" y="2.5" width="3.2" height="11" rx="1"/><rect x="9.3" y="2.5" width="3.2" height="11" rx="1"/></svg>';
   function frame() {
     // 拖播放线时，时钟、字幕预览和列表高亮都显示拖到的位置。
     const pos = wave.headPreview() ?? hub.position();
-    $("posText").textContent = U.formatTime(pos, 3);
+    const clock = U.formatTime(pos, 3);
+    if ($("posText").textContent !== clock) { $("posText").textContent = clock; $("screenTc").textContent = clock; }
     const playing = hub.isPlaying() || !!hub.loop;
-    $("playBtn").textContent = playing ? "❚❚" : "▶";
+    if (playing !== frame.playing) { $("playBtn").innerHTML = playing ? ICON_PAUSE : ICON_PLAY; frame.playing = playing; }
     if (hub.isPlaying() && S.mode !== "refine" && !wave.drag) wave.follow(pos);
     wave.draw();
+    const range = hub.main ? `${U.formatTime(wave.start)} – ${U.formatTime(Math.min(wave.end, hub.duration))}` : "";
+    if ($("rangeText").textContent !== range) $("rangeText").textContent = range;
     if (S.snap) {
       updateLiveList();
       updatePreview(pos);
+      updateRefineCard();
       const cr = currentRow(pos);
-      if (cr !== S.playingRow) {
-        $("list").querySelector(".row.playing")?.classList.remove("playing");
-        $("list").querySelector(`.row[data-i="${cr}"]`)?.classList.add("playing");
+      if (cr !== S.playingRow || S.playedFor !== cr) {
+        // 正在唱的行高亮，已经唱过的行文字变暗。
+        const rs = rows();
+        for (const el of $("list").children) {
+          const i = Number(el.dataset.i), r = rs[i];
+          el.classList.toggle("playing", i === cr);
+          el.classList.toggle("played", !!r && i !== cr && !r.exempt && r.startMs !== null && r.startMs < pos);
+        }
         S.playingRow = cr;
+        S.playedFor = cr;
       }
     }
     requestAnimationFrame(frame);
@@ -1053,6 +1225,7 @@
   // ---------- 波形 ----------
   const wave = new Waveform($("wave"), {
     getMarkers: liveMarkers,
+    getPending: () => S.runs,
     getPosition: () => hub.position(),
     getLoop: () => hub.loop,
     onSeek: ms => {
@@ -1138,7 +1311,9 @@
     if (!S.snap) { if (k === "?") showHelp(); return; }
     if (k === "ArrowUp" || k === "ArrowDown") {
       e.preventDefault();
-      const i = S.sel + (k === "ArrowUp" ? -1 : 1);
+      const show = rowFilter(), dir = k === "ArrowUp" ? -1 : 1;
+      let i = S.sel + dir;
+      while (i >= 0 && i < rows().length && !show(i)) i += dir;
       if (i < 0 || i >= rows().length) return;
       select(i, {range: e.shiftKey});
       if (!e.shiftKey) listenRow(i);
@@ -1167,11 +1342,11 @@
         <tr><td colspan="2"><b>浏览</b></td></tr>
         ${row(["空格"], "播放 / 暂停")}${row(["↑", "↓"], "上一句 / 下一句并试听（Shift 多选）")}
         ${row(["←", "→"], "后退 / 前进 1 秒（Shift 5 秒）")}${row(["Enter"], "从选中句前 1 秒试听")}
-        ${row(["T"], "打点模式")}${row(["Y"], "拖音模式")}${row(["F"], "精修选中句的开唱")}${row(["F2"], "编辑歌词和时间")}
+        ${row(["T"], "打点")}${row(["Y"], "拖音打点")}${row(["F"], "精修选中句的开唱")}${row(["F2"], "编辑歌词和时间")}
         ${row(["Alt+←", "Alt+→"], "挪动尾段切分位置")}${row(["Ctrl+Z", "Ctrl+Y"], "撤销 / 重做")}
-        <tr><td colspan="2"><b>打点 / 拖音模式</b></td></tr>
-        ${row(["空格"], "写入下一个点（拖音模式依次为开唱、尾字开唱、唱完）")}${row(["↓"], "跳过本句，留作待打点")}
-        ${row(["→"], "拖音模式：跳过本句剩下的尾字开唱和唱完")}${row(["Backspace"], "撤销上一次打点")}
+        <tr><td colspan="2"><b>打点 / 拖音打点</b></td></tr>
+        ${row(["空格"], "写入下一个点（拖音打点依次为开唱、尾字开唱、唱完）")}${row(["↓"], "跳过本句，留作待打点")}
+        ${row(["→"], "拖音打点：跳过本句剩下的尾字开唱和唱完")}${row(["Backspace"], "撤销上一次打点")}
         ${row(["Enter"], "播放 / 暂停")}${row(["Esc"], "退出")}
         <tr><td colspan="2"><b>精修</b></td></tr>
         ${row(["←", "→"], "移动 10 毫秒（Shift 50 毫秒），停手后自动从新标记前重播")}${row(["Tab"], "在开唱、尾字开唱、唱完之间切换")}
@@ -1180,7 +1355,7 @@
         ${row(["拖竖线", "拖块边缘"], "改开唱、尾字开唱或唱完，拖动中列表和预览实时变化，松手记为一步撤销")}
         ${row(["单击歌词块"], "选中并试听")}${row(["双击歌词块"], "精修这句开唱")}${row(["Alt+拖块身"], "整句移动（多选时选中的行一起移动），碰到相邻句停住")}${row(["拖块身", "拖空白"], "平移视图")}
         ${row(["滚轮"], "缩放（Shift 平移）")}${row(["单击空白"], "定位")}
-        ${row(["拖红色播放线"], "拖动中只预览，松手跳转；顶部三角把手总能抓到，拖到边缘视图自动滚动")}
+        ${row(["拖播放头"], "拖动中只预览，松手跳转；顶部的红色时间牌总能抓到，拖到边缘视图自动滚动")}
         <tr><td colspan="2"><b>编辑框</b></td></tr>
         ${row(["Enter"], "保存")}${row(["Shift+Enter"], "在光标处拆句")}${row(["Esc"], "取消")}
       </table>`,
@@ -1189,6 +1364,15 @@
   }
 
   // ---------- 事件绑定 ----------
+  /** 分段按钮：点哪个亮哪个。回调返回 false 时不切换。 */
+  function segClick(seg, fn) {
+    seg.addEventListener("click", e => {
+      const b = e.target.closest("button");
+      if (!b || b.classList.contains("on")) return;
+      if (fn(b) === false) return;
+      for (const x of seg.children) x.classList.toggle("on", x === b);
+    });
+  }
   const list = $("list");
   list.addEventListener("mousedown", e => { if (e.shiftKey || e.detail > 1) e.preventDefault(); });
   list.addEventListener("click", e => {
@@ -1244,16 +1428,44 @@
   $("vocalInput").onchange = e => { const f = e.target.files[0]; e.target.value = ""; if (f) openVocal(f); };
   $("vocalRemove").onclick = () => {
     hub.removeVocal(); wave.setBuffer("vocal", null);
-    $("vocalName").textContent = ""; $("vocalRemove").hidden = true; $("vocalControls").hidden = true; $("wfSource").value = "mix";
+    $("vocalName").textContent = "可选 · 波形显示人声更易对点"; $("vocalName").title = "";
+    $("vocalRemove").hidden = true; $("vocalControls").hidden = true;
+    for (const b of $("wfSeg").children) b.classList.toggle("on", b.dataset.wf === "mix");
   };
   $("balance").oninput = e => hub.setBalance(Number(e.target.value) / 100);
   $("vocalOffset").onchange = e => { const v = Math.round(Number(e.target.value) || 0); hub.setVocalOffset(v); wave.setVocalOffset(v); };
-  $("wfSource").onchange = e => wave.setSource(e.target.value);
+  segClick($("wfSeg"), b => { if (b.dataset.wf === "vocal" && !hub.vocal) return false; wave.setSource(b.dataset.wf); });
 
   $("playBtn").onclick = () => { if (needAudio()) { if (S.mode === "refine") exitMode(); else hub.toggle(); } };
-  $("rateSel").onchange = e => { hub.setRate(Number(e.target.value)); say(`播放速度 ${e.target.value}×（直接变速，音调随之变化；写入的时间仍是原曲位置）`); };
-  $("tapBtn").onclick = () => enterTap("tap");
-  $("sustainBtn").onclick = () => enterTap("sustain");
+  segClick($("rateSeg"), b => { hub.setRate(Number(b.dataset.rate)); say(`播放速度 ${b.dataset.rate}×（直接变速，音调随之变化；写入的时间仍是原曲位置）`); });
+  $("modeSeg").addEventListener("click", e => {
+    const m = e.target.closest("button")?.dataset.mode;
+    if (!m) return;
+    if (S.editing >= 0) endEdit(true);
+    if (m === "browse") { if (S.mode !== "browse") exitMode(); return; }
+    if (m === "tap" || m === "sustain") { enterTap(m); return; }
+    if (S.mode === "refine") exitMode();
+    else if (S.snap && S.sel >= 0) enterRefine(S.sel, "start");
+  });
+  $("filterSeg").addEventListener("click", e => {
+    const f = e.target.closest("button")?.dataset.filter;
+    if (!f || !S.snap) return;
+    if (f === "pending" && !S.issues.pending.length) { say("没有待打点的行"); return; }
+    if (f === "conflict" && !S.issues.conflicts.length) { say("没有冲突"); return; }
+    S.filter = f;
+    renderList();
+    const show = rowFilter();
+    if (!show(S.sel)) { const first = rows().findIndex((_, i) => show(i)); if (first >= 0) select(first); }
+  });
+  for (const b of document.querySelectorAll("[data-open]")) b.onclick = () => $(b.dataset.open === "audio" ? "audioInput" : "lyricsInput").click();
+  $("refWhich").addEventListener("click", e => {
+    const p = e.target.closest("button")?.dataset.point;
+    if (p && S.refine) enterRefine(S.refine.index, p);
+  });
+  $("refNudge").addEventListener("click", e => {
+    const d = Number(e.target.closest("button")?.dataset.nudge);
+    if (d) nudge(d);
+  });
   $("compInput").value = S.settings.comp;
   $("compInput").onchange = e => { S.settings.comp = Math.round(Number(e.target.value) || 0); e.target.value = S.settings.comp; saveSettings(); };
   $("calibBtn").onclick = calibrate;
@@ -1276,10 +1488,9 @@
     if (codes) say(`冲突：第 ${S.sel + 1} 行${codes.map(U.conflictText).join("；")}（共 ${lines.length} 处）`);
   };
 
-  document.querySelectorAll('input[name="pv"]').forEach(r => {
-    r.checked = r.value === S.settings.preview;
-    r.onchange = () => { S.settings.preview = r.value; saveSettings(); };
-  });
+  for (const b of $("pvSeg").children) b.classList.toggle("on", b.dataset.pv === S.settings.preview);
+  $("fadeBox").style.opacity = S.settings.preview === "fade" ? "" : ".45";
+  segClick($("pvSeg"), b => { S.settings.preview = b.dataset.pv; saveSettings(); $("fadeBox").style.opacity = b.dataset.pv === "fade" ? "" : ".45"; });
   $("fadeMs").value = S.settings.fadeMs;
   $("fadeMs").onchange = e => { S.settings.fadeMs = Math.max(0, Math.round(Number(e.target.value) || 0)); e.target.value = S.settings.fadeMs; saveSettings(); };
   $("clickOn").checked = S.settings.clickOn;
@@ -1308,6 +1519,8 @@
     if (S.dirty) { saveDraft(); e.preventDefault(); e.returnValue = ""; }
   });
   window.addEventListener("pagehide", () => { if (S.snap) saveDraft(); });
+
+  render();
 
   // 供自动化检查读取状态。
   globalThis.__lyricTimer = {S, hub, wave, rows, act, select, enterTap, enterRefine, exportFlow, handleFiles};

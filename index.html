@@ -8,121 +8,172 @@
 </head>
 <body>
 <header class="top">
-  <strong class="brand">歌词校时器</strong>
-  <button id="openAudio" type="button">打开音频</button>
-  <button id="openLyrics" type="button">打开歌词</button>
-  <span id="fileInfo" class="muted file-info"></span>
+  <div class="logo"><i>♪</i>歌词校时器</div>
+  <div class="sep"></div>
+  <span id="noFiles" class="muted">尚未载入文件</span>
+  <button id="openAudio" type="button" class="file" title="打开或更换音频" hidden><span class="ic a">♫</span><b id="audioName">打开音频</b><span id="audioMeta" class="meta num"></span></button>
+  <button id="openLyrics" type="button" class="file" title="打开或更换歌词" hidden><span class="ic l">≡</span><b id="lyricsName">打开歌词</b><span id="lyricsMeta" class="meta num"></span></button>
   <span class="spacer"></span>
-  <button id="pendingBtn" type="button" class="count-btn warn" hidden title="跳到下一处待打点">待打点 <b>0</b></button>
-  <button id="conflictBtn" type="button" class="count-btn danger" hidden title="跳到下一处顺序冲突">冲突 <b>0</b></button>
-  <button id="undoBtn" type="button" title="Ctrl+Z">撤销</button>
-  <button id="redoBtn" type="button" title="Ctrl+Y">重做</button>
-  <button id="exportBtn" type="button" class="primary">导出 LRC</button>
-  <button id="helpBtn" type="button" title="?">快捷键</button>
+  <div id="progress" class="progress" hidden>
+    <span class="lbl">已校</span><b class="num" id="doneText">0<span class="muted"> / 0</span></b>
+    <div class="bar"><span id="doneBar" class="done"></span><span id="pendBar" class="pend"></span></div>
+    <button id="pendingBtn" type="button" class="chip warn" hidden title="跳到下一处待打点"><span class="dot"></span>待打点 <b class="num">0</b></button>
+    <button id="conflictBtn" type="button" class="chip danger" hidden title="跳到下一处顺序冲突"><span class="dot"></span>冲突 <b class="num">0</b></button>
+    <span id="readyChip" class="chip ok" hidden>可以导出</span>
+  </div>
+  <div class="icons">
+    <button id="undoBtn" type="button" class="icon ghost" title="撤销 Ctrl+Z"><svg viewBox="0 0 24 24"><path d="M9 14 4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/></svg></button>
+    <button id="redoBtn" type="button" class="icon ghost" title="重做 Ctrl+Y"><svg viewBox="0 0 24 24"><path d="m15 14 5-5-5-5"/><path d="M20 9H9.5a5.5 5.5 0 0 0 0 11H13"/></svg></button>
+    <button id="helpBtn" type="button" class="icon ghost" title="快捷键 ?"><svg viewBox="0 0 24 24"><rect x="3" y="6" width="18" height="12" rx="2"/><path d="M7 10h.01M11 10h.01M15 10h.01M7 14h10"/></svg></button>
+  </div>
+  <button id="exportBtn" type="button" class="primary"><svg viewBox="0 0 24 24"><path d="M12 4v11"/><path d="m7 10 5 5 5-5"/><path d="M5 20h14"/></svg>导出 LRC</button>
   <input id="audioInput" type="file" accept="audio/*,.mp3,.wav,.flac,.m4a,.aac,.ogg,.opus" hidden>
   <input id="lyricsInput" type="file" accept=".lrc,.txt,text/plain" hidden>
   <input id="vocalInput" type="file" accept="audio/*,.mp3,.wav,.flac,.m4a,.aac,.ogg,.opus" hidden>
 </header>
 
 <section class="transport">
-  <button id="playBtn" type="button" class="play" title="空格">▶</button>
-  <span class="clock"><b id="posText">00:00.000</b><span class="muted"> / </span><span id="durText" class="muted">00:00.000</span></span>
-  <label class="field">速度
-    <select id="rateSel">
-      <option value="1">1×</option>
-      <option value="0.75">0.75×</option>
-      <option value="0.5">0.5×</option>
-    </select>
-  </label>
-  <span id="modeBadge" class="mode" data-mode="browse">浏览</span>
-  <button id="tapBtn" type="button" title="T">打点</button>
-  <button id="sustainBtn" type="button" title="Y">拖音模式</button>
+  <button id="playBtn" type="button" class="play" title="播放 / 暂停（空格）"></button>
+  <div class="clock num"><span id="posText">00:00.000</span> <small>/ <span id="durText">00:00.000</span></small></div>
+  <div class="sep"></div>
+  <div class="seg" id="rateSeg" title="直接变速，音调随之变化；写入的时间仍是原曲位置">
+    <button type="button" data-rate="0.5">0.5×</button><button type="button" data-rate="0.75">0.75×</button><button type="button" data-rate="1" class="on">1×</button>
+  </div>
+  <div class="sep"></div>
+  <div class="seg mode-seg" id="modeSeg">
+    <button type="button" data-mode="browse" class="on">浏览</button>
+    <button type="button" data-mode="tap" id="tapBtn">打点 <kbd>T</kbd></button>
+    <button type="button" data-mode="sustain" id="sustainBtn">拖音打点 <kbd>Y</kbd></button>
+    <button type="button" data-mode="refine" id="refineBtn" title="精修选中句的开唱（F），也可双击歌词或标记">精修 <kbd>双击</kbd></button>
+  </div>
   <span class="spacer"></span>
-  <label class="field" title="打点时从听到的位置中扣除的反应和设备延迟">打点补偿
-    <input id="compInput" type="number" step="1" min="-500" max="1000" value="0"> 毫秒
-  </label>
+  <span class="lbl">打点补偿</span>
+  <label class="input num" title="打点时从听到的位置中扣除的反应和设备延迟"><input id="compInput" type="number" step="1" min="-500" max="1000" value="0"><span class="unit">毫秒</span></label>
   <button id="calibBtn" type="button">校准</button>
 </section>
 
-<main class="workspace">
-  <section class="panel lyrics">
-    <div class="panel-head">
-      <h2>歌词</h2>
-      <span id="lyricsCount" class="muted"></span>
+<main class="work">
+  <section class="panel lyrics" id="lyricsPanel">
+    <div class="ph" id="lyricsHead">
+      <h2>歌词</h2><span id="lyricsCount" class="muted num"></span>
       <span class="spacer"></span>
-      <div class="row-tools" id="rowTools">
-        <button type="button" data-op="edit" title="F2">编辑</button>
-        <button type="button" data-op="merge">合并下句</button>
-        <button type="button" data-op="insert">插入行</button>
-        <button type="button" data-op="delete">删除</button>
-        <button type="button" data-op="exempt">无需打点</button>
-        <button type="button" data-op="clear">清除时间</button>
-        <span class="tail-tools">
-          <button type="button" data-op="tailLeft" title="Alt+←">尾段 ◀</button>
-          <button type="button" data-op="tailRight" title="Alt+→">▶</button>
-          <button type="button" data-op="untail">取消拖音</button>
-        </span>
+      <div class="seg" id="filterSeg">
+        <button type="button" data-filter="all" class="on">全部 <span class="num muted" id="fAll">0</span></button>
+        <button type="button" data-filter="pending">待打点 <span class="num" id="fPend">0</span></button>
+        <button type="button" data-filter="conflict">冲突 <span class="num" id="fConf">0</span></button>
       </div>
     </div>
+    <div id="modebar" class="modebar" hidden></div>
+    <div class="cols" id="cols"><span class="c-no">#</span><span>开唱</span><span>歌词</span><span>拖音 · 尾字 / 唱完</span><span class="c-st">状态</span></div>
     <div id="list" class="list"></div>
-    <div id="emptyHint" class="empty">
-      <p><b>把音频和歌词拖进窗口</b>，或用左上角按钮打开。</p>
-      <p class="muted">歌词可以是 LRC，也可以是没有时间的纯文本（整首标为待打点）。<br>音频只在本机解码播放，不会上传。上次未导出的进度会在载入同一音频后提示恢复。</p>
+    <div id="filterEmpty" class="filter-empty muted" hidden></div>
+    <div class="rowbar" id="rowTools">
+      <span class="who" id="rowWho"></span>
+      <button type="button" class="ghost sm" data-op="edit">编辑<kbd>F2</kbd></button>
+      <button type="button" class="ghost sm" data-op="merge">合并下句</button>
+      <button type="button" class="ghost sm" data-op="insert">插入行</button>
+      <button type="button" class="ghost sm" data-op="exempt">无需打点</button>
+      <button type="button" class="ghost sm" data-op="clear">清除时间</button>
+      <div class="sep"></div>
+      <button type="button" class="ghost sm sus" data-op="tailLeft">尾段 ◀<kbd>Alt←</kbd></button>
+      <button type="button" class="ghost sm sus" data-op="tailRight">▶<kbd>Alt→</kbd></button>
+      <button type="button" class="ghost sm" data-op="untail">取消拖音</button>
+      <span class="spacer"></span>
+      <button type="button" class="ghost sm del" data-op="delete">删除</button>
+    </div>
+    <div id="emptyHint" class="empty-wrap">
+      <div class="drop">
+        <h3>把音频和歌词拖进窗口</h3>
+        <p>两个文件可以一起拖。音频只在本机解码播放，不会上传。</p>
+        <div class="slots">
+          <div class="slot" id="slotAudio"><div class="big a">♫</div><div class="slot-text"><h4>音频</h4><div class="fmt" id="slotAudioText">MP3 · WAV · FLAC · M4A 等</div></div><button type="button" data-open="audio">打开音频</button></div>
+          <div class="slot"><div class="big l">≡</div><div class="slot-text"><h4>歌词</h4><div class="fmt">LRC 或纯文本，自动识别编码</div></div><button type="button" data-open="lyrics">打开歌词</button></div>
+        </div>
+        <div class="recent" id="draftCard" hidden>
+          <h5>未导出的草稿 · 载入同一音频后可恢复</h5>
+          <div class="rc">
+            <span class="ic a">♫</span><b id="draftName"></b>
+            <span class="muted num small" id="draftInfo"></span><span class="spacer"></span>
+            <div class="mbar"><span id="draftBar"></span></div>
+            <button type="button" class="sm" data-open="audio">选择该音频</button>
+          </div>
+        </div>
+        <div class="tips"><span><kbd>T</kbd> 打点</span><span><kbd>Y</kbd> 拖音打点</span><span><kbd>空格</kbd> 播放 / 记录</span><span><kbd>?</kbd> 全部快捷键</span></div>
+      </div>
     </div>
   </section>
 
   <aside class="side">
     <section class="panel">
-      <div class="panel-head">
-        <h2>字幕预览</h2>
-        <span class="spacer"></span>
-        <label class="field"><input type="radio" name="pv" value="cut"> 硬切</label>
-        <label class="field"><input type="radio" name="pv" value="fade" checked> 淡入
-          <input id="fadeMs" type="number" min="0" max="2000" step="10" value="200"> 毫秒</label>
+      <div class="ph">
+        <h2>字幕预览</h2><span class="spacer"></span>
+        <div class="seg" id="pvSeg"><button type="button" data-pv="cut">硬切</button><button type="button" data-pv="fade">淡入</button></div>
+        <label class="input num sm" id="fadeBox" title="淡入时长"><input id="fadeMs" type="number" min="0" max="2000" step="10" value="200"><span class="unit">毫秒</span></label>
       </div>
-      <div class="screen"><div id="subtitle" class="subtitle"></div></div>
-      <div id="nextLine" class="next-line"></div>
+      <div class="screen">
+        <div class="safe"></div>
+        <span class="tc num" id="screenTc"></span><span class="res">16 : 9</span>
+        <div id="subtitle" class="sub"></div>
+        <span id="screenEmpty" class="screen-empty">载入后在这里预览字幕</span>
+      </div>
+      <div class="next" id="nextBox"><span>下一句</span><b id="nextLine"></b></div>
     </section>
 
-    <section class="panel">
-      <div class="panel-head"><h2>精修</h2></div>
+    <section class="panel refine-card" id="refineCard" hidden>
+      <div class="ph">
+        <h2 class="c-ref">精修</h2><span class="muted" id="refRow"></span><span class="spacer"></span>
+        <label class="switch" title="循环播放到标记处时响一下"><input id="clickOn" type="checkbox" checked><span class="track"></span>提示音</label>
+      </div>
       <div class="form">
-        <label class="field"><input id="clickOn" type="checkbox" checked> 标记处提示音</label>
-        <span class="muted small">双击歌词或波形标记进入；循环播放标记前 1 秒至后 2 秒（唱完点为前 2 秒至后 1 秒）。</span>
+        <div class="which" id="refWhich">
+          <button type="button" data-point="start">开唱</button><button type="button" data-point="tail">尾字开唱</button><button type="button" data-point="end">唱完</button>
+        </div>
+        <div class="refine-big"><span class="t num" id="refTime"></span><span class="d num" id="refDelta" hidden></span><span class="spacer"></span><span class="muted num small" id="refOrig"></span></div>
+        <div class="nudge" id="refNudge">
+          <button type="button" class="num" data-nudge="-50">−50</button><button type="button" class="num" data-nudge="-10">−10</button>
+          <button type="button" class="num" data-nudge="10">+10</button><button type="button" class="num" data-nudge="50">+50</button>
+        </div>
       </div>
     </section>
 
-    <section class="panel">
-      <div class="panel-head"><h2>人声轨（可选）</h2></div>
-      <div class="form">
-        <button id="vocalBtn" type="button">载入人声轨</button>
-        <span id="vocalName" class="muted"></span>
-        <button id="vocalRemove" type="button" hidden>移除</button>
+    <section class="panel" id="vocalPanel">
+      <div class="collapsed">
+        <h2>人声轨</h2><span class="muted small" id="vocalName">可选 · 波形显示人声更易对点</span><span class="spacer"></span>
+        <button type="button" class="sm" id="vocalBtn"><svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>载入</button>
+        <button type="button" class="sm" id="vocalRemove" hidden>移除</button>
       </div>
       <div class="form" id="vocalControls" hidden>
-        <label class="field">试听 混音 <input id="balance" type="range" min="0" max="100" value="50"> 人声</label>
-        <label class="field">偏移 <input id="vocalOffset" type="number" step="1" value="0"> 毫秒</label>
-        <label class="field">波形
-          <select id="wfSource"><option value="mix">混音</option><option value="vocal">人声</option></select>
-        </label>
+        <div class="field-row"><span class="lbl">试听</span><span class="small muted">混音</span><input id="balance" type="range" min="0" max="100" value="50"><span class="small muted">人声</span></div>
+        <div class="field-row"><span class="lbl">偏移</span><label class="input num"><input id="vocalOffset" type="number" step="1" value="0"><span class="unit">毫秒</span></label></div>
+        <div class="field-row"><span class="lbl">波形</span><div class="seg" id="wfSeg"><button type="button" data-wf="mix" class="on">混音</button><button type="button" data-wf="vocal">人声</button></div></div>
       </div>
     </section>
   </aside>
 </main>
 
 <section class="timeline">
-  <div class="timeline-head">
-    <button id="zoomOut" type="button" title="缩小">－</button>
-    <button id="zoomIn" type="button" title="放大">＋</button>
-    <button id="zoomFit" type="button">全曲</button>
-    <span class="muted small">滚轮缩放 · Shift+滚轮平移 · 拖动竖线或歌词块边缘改时间 · 单击歌词块试听、双击精修 · Alt+拖歌词块整句移动 · 拖红色播放线或单击空白处定位</span>
+  <div class="tl-head">
+    <button id="zoomOut" type="button" class="icon sm" title="缩小"><svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="6"/><path d="m20 20-4.5-4.5M8 11h6"/></svg></button>
+    <button id="zoomIn" type="button" class="icon sm" title="放大"><svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="6"/><path d="m20 20-4.5-4.5M11 8v6M8 11h6"/></svg></button>
+    <button id="zoomFit" type="button" class="sm"><svg viewBox="0 0 24 24"><path d="M4 9V5h4M20 9V5h-4M4 15v4h4M20 15v4h-4"/></svg>全曲</button>
+    <span id="rangeText" class="range num"></span>
+    <span class="spacer"></span>
+    <div class="legend">
+      <span><i class="lg-start"></i>开唱</span><span><i class="lg-tail"></i>尾字 / 唱完</span><span><i class="lg-head"></i>播放头</span>
+      <span id="legendLoop" hidden><i class="lg-loop"></i>精修循环</span>
+    </div>
+    <div class="sep"></div>
+    <span class="muted tl-hint">滚轮缩放 · 拖竖线改时间 · 拖播放头定位 · <kbd>Alt</kbd>+拖块整句移动</span>
   </div>
-  <div id="wave" class="wave"><canvas class="wf-bg"></canvas><canvas class="wf-fg"></canvas></div>
+  <div id="wave" class="wave">
+    <canvas class="wf-bg"></canvas><canvas class="wf-played"></canvas><canvas class="wf-fg"></canvas>
+    <div id="waveEmpty" class="tl-empty">载入音频后显示波形</div>
+  </div>
 </section>
 
 <footer class="status">
   <span id="hint" class="hint"></span>
-  <span id="message" class="message" aria-live="polite"></span>
+  <span class="msg"><span class="dot" id="msgDot"></span><span id="message" aria-live="polite">就绪</span></span>
 </footer>
 
 <dialog id="dialog"><form method="dialog" id="dialogForm"></form></dialog>
