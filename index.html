@@ -19,7 +19,7 @@
     <div class="bar"><span id="doneBar" class="done"></span><span id="pendBar" class="pend"></span></div>
     <button id="pendingBtn" type="button" class="chip warn" hidden title="跳到下一处待打点"><span class="dot"></span>待打点 <b class="num">0</b></button>
     <button id="conflictBtn" type="button" class="chip danger" hidden title="跳到下一处顺序冲突"><span class="dot"></span>冲突 <b class="num">0</b></button>
-    <span id="readyChip" class="chip ok" hidden>可以导出</span>
+    <span id="readyChip" class="chip ok" hidden>已全部打点</span>
   </div>
   <div class="icons">
     <button id="undoBtn" type="button" class="icon ghost" title="撤销 Ctrl+Z"><svg viewBox="0 0 24 24"><path d="M9 14 4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/></svg></button>
@@ -90,7 +90,7 @@
           <div class="slot"><div class="big l">≡</div><div class="slot-text"><h4>歌词</h4><div class="fmt">LRC 或纯文本，自动识别编码</div></div><button type="button" data-open="lyrics">打开歌词</button></div>
         </div>
         <div class="recent" id="draftCard" hidden>
-          <h5>未导出的草稿 · 载入同一音频后可恢复</h5>
+          <h5 id="draftTitle"></h5>
           <div class="rc">
             <span class="ic a">♫</span><b id="draftName"></b>
             <span class="muted num small" id="draftInfo"></span><span class="spacer"></span>
