@@ -28,6 +28,8 @@ test("主流程", {timeout: 180000}, async t => {
     // B. 打点模式
     await page.click('.row[data-i="1"]');
     await page.keyboard.press("t");
+    await page.locator("#modebar .switch").click();
+    check("B 关闭循环本句，使用连续打点", await ev(() => !__lyricTimer.S.settings.tapLoop && !__lyricTimer.hub.loop));
     check("B 打点模式从起始句前 3 秒开播", await ev(() => __lyricTimer.S.mode) === "tap" && Math.abs(await ev(() => __lyricTimer.hub.position())) < 300);
     for (const ms of [2000, 4000, 6000]) { await waitPos(ms); await page.keyboard.press("Space"); }
     let r = await rows();
@@ -36,6 +38,9 @@ test("主流程", {timeout: 180000}, async t => {
     await page.keyboard.press("Backspace");
     r = await rows();
     check("B Backspace 撤销上一次打点，选中行退回", r[3].s === 6100 && await ev(() => __lyricTimer.S.sel) === 3);
+    await page.keyboard.press("ArrowDown");
+    check("B 连续打点按 ↓ 清空本句并跳到下一句", (await rows())[3].s === null && await ev(() => __lyricTimer.S.sel) === 4);
+    await page.keyboard.press("Backspace");
     await page.keyboard.press("Escape");
 
     // C. 拖音模式
