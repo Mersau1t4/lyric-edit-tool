@@ -8,7 +8,7 @@
   const $ = id => document.getElementById(id);
   const hub = new AudioHub();
   const PREROLL_LISTEN = 1000;  // 单击试听：从开唱前 1 秒
-  const PREROLL_TAP = 3000;     // 打点模式：从起始句前 3 秒
+  const PREROLL_TAP = 3000;     // 连续打点：从起始句前 3 秒
   const NUDGE_IDLE = 300;       // 精修：停手 0.3 秒后提交并重播
   const DRAFT_KEY = "lyric-timer:draft:v1";
   const SETTINGS_KEY = "lyric-timer:settings:v1";
@@ -24,6 +24,7 @@
     sel: -1,
     multi: new Set(),
     mode: "browse",      // browse | tap | sustain | refine
+    tapRange: null,      // 本轮固定范围，暂停时保留
     refine: null,        // {index, point, temp, timer}
     editing: -1,
     justInserted: -1,
@@ -31,7 +32,7 @@
     playingRow: -1,
     filter: "all",       // 列表筛选：all | pending | conflict
     runs: [],            // 待打点占位（时间轴歌词轨用）
-    settings: {comp: 0, preview: "fade", fadeMs: 200, clickOn: true},
+    settings: {comp: 0, preview: "fade", fadeMs: 200, clickOn: true, tapLoop: true},
   };
 
   // ---------- 设置 ----------
@@ -336,6 +337,7 @@
   }
 
   const MODE_KEYS = {
+    tapLoop: [["空格", "记录"], ["↑↓", "换句"], ["Backspace", "撤销"], ["L", "循环开关"], ["Esc", "退出"]],
     browse: [["空格", "播放/暂停"], ["T", "打点"], ["Y", "拖音打点"], ["F2", "编辑"], ["?", "全部快捷键"]],
     tap: [["空格", "记录开唱"], ["↓", "跳过本句"], ["Backspace", "撤销上一点"], ["Enter", "播放/暂停"], ["Esc", "退出"]],
     sustain: [["空格", "依次记录"], ["→", "跳过尾部"], ["↓", "跳过本句"], ["Backspace", "撤销上一点"], ["Enter", "播放/暂停"]],
@@ -346,8 +348,8 @@
     for (const button of $("filterSeg").children) button.disabled = S.mode === "tap" || S.mode === "sustain";
     document.body.dataset.mode = S.mode;
     for (const b of $("modeSeg").children) b.classList.toggle("on", b.dataset.mode === S.mode);
-    $("hint").innerHTML = MODE_KEYS[S.mode].map(([k, v]) => `<span class="k">${kbdHtml(k)}${esc(v)}</span>`).join("");
-    $("legendLoop").hidden = S.mode !== "refine";
+    $("hint").innerHTML = MODE_KEYS[S.tapRange ? "tapLoop" : S.mode].map(([k, v]) => `<span class="k">${kbdHtml(k)}${esc(v)}</span>`).join("");
+    $("legendLoop").hidden = S.mode !== "refine" && !S.tapRange;
     wave.mode = S.mode;
     renderModebar();
     renderRefineCard();
@@ -361,15 +363,22 @@
     mb.hidden = false;
     const c = S.snap.cursor;
     const keys = list => `<span class="spacer"></span><span class="keys">${list.map(([k, v]) => `${kbdHtml(k)} ${esc(v)}`).join(" · ")}</span>`;
-    const at = c && c.index >= 0 ? `第 ${c.index + 1} 行` : "已到最后一句";
-    if (S.mode === "tap") {
-      mb.innerHTML = `<span class="t">打点</span><span class="muted">${at}</span>` + keys([["空格", "记录"], ["↓", "跳过本句"], ["Esc", "退出"]]);
-    } else if (S.mode === "sustain") {
-      const order = ["start", "tail", "end"], now = order.indexOf(c?.point || "start");
-      const steps = order.map((p, k) => `<span class="step ${k < now ? "done" : k === now ? "now" : ""}">${k === now ? `<span class="n">${k + 1}</span>` : ""}${POINT_NAME[p]}</span>`)
-        .join('<span class="arrow">›</span>');
-      mb.innerHTML = `<span class="t">拖音打点</span><span class="muted">${at}</span><div class="steps">${steps}</div>`
-        + keys([["空格", "记录"], ["→", "跳过尾部"], ["↓", "跳过本句"], ["Esc", "退出"]]);
+    if (S.mode === "tap" || S.mode === "sustain") {
+      const sustain = S.mode === "sustain", range = S.tapRange;
+      let at = c.index >= 0 ? `第 ${c.index + 1} 行` : "已到最后一句";
+      if (range) at += ` · 循环 ${U.formatTime(range.start)} – ${U.formatTime(range.end)}`;
+      let html = `<span class="t">${sustain ? "拖音打点" : "打点"}</span><span class="muted">${at}</span>`;
+      if (sustain) {
+        const order = ["start", "tail", "end"], now = order.indexOf(c.point);
+        const steps = order.map((p, k) => `<span class="step ${k < now ? "done" : k === now ? "now" : ""}">${k === now ? `<span class="n">${k + 1}</span>` : ""}${POINT_NAME[p]}</span>`)
+          .join('<span class="arrow">›</span>');
+        html += `<div class="steps">${steps}</div>`;
+      }
+      if (!range) html += keys([["空格", "记录"], ...(sustain ? [["→", "跳过尾部"]] : []), ["↓", "跳过本句"], ["Esc", "退出"]]);
+      html += `<label class="switch"><input id="tapLoop" type="checkbox" ${range ? "checked" : ""}><span class="track"></span>循环本句 <kbd>L</kbd></label>`;
+      if (range && sustain) html += '<span class="tap-note">新一轮从开唱重敲，会清空本句尾字开唱和唱完</span>';
+      mb.innerHTML = html;
+      $("tapLoop").onchange = toggleTapLoop;
     } else if (S.mode === "refine" && S.refine) {
       const rf = S.refine, [a, b] = loopFor(rf.point, refineTime());
       mb.innerHTML = `<span class="t">精修</span><span class="muted">第 ${rf.index + 1} 行 · ${POINT_NAME[rf.point]} · 循环 ${U.formatTime(a)} – ${U.formatTime(b)}</span>`
@@ -689,6 +698,13 @@
     say("已重做");
   }
   function followCursor() {
+    // 跨句或切换模式后撤销，历史游标不能把打点目标带离本句。
+    if (S.tapRange && (S.snap.cursor.index !== S.sel || S.snap.mode !== tapMode())) {
+      if (!rows()[S.sel] || rows()[S.sel].exempt) { exitMode(); return; }
+      S.session.begin(S.sel, tapMode());
+      refresh();
+      render();
+    }
     if ((S.mode === "tap" || S.mode === "sustain") && S.snap.cursor.index >= 0) select(S.snap.cursor.index);
   }
 
@@ -710,23 +726,82 @@
   }
 
   // ---------- 打点模式 ----------
+  const tapMode = () => S.mode === "sustain" ? "sustain" : "normal";
+
+  function tapLoopRange(i) {
+    const rs = rows(), row = rs[i];
+    const anchor = row.startMs ?? prevStart(i) ?? 0;
+    const start = Math.min(hub.duration, Math.max(0, anchor - 2000));
+    let end = hub.duration;
+    for (let j = i + 1; j < rs.length; j++) {
+      if (!rs[j].exempt && rs[j].startMs !== null) { end = rs[j].startMs + 2000; break; }
+    }
+    if (row.tail?.endMs != null && row.tail.endMs > end) end = row.tail.endMs + 2000;
+    return {start, end: Math.min(hub.duration, Math.max(0, end))};
+  }
+
+  function playTapRange(keepPlaying = false, from = S.tapRange.start) {
+    const {start, end} = S.tapRange;
+    hub.playLoop(start, end, null, {
+      keepPlaying, from: from >= start && from < end ? from : start,
+      onRepeat: () => startTapRow(S.snap.cursor.index),
+    });
+  }
+
+  /** 进入、换句、重播都从开唱开始。只有换句时允许沿用正在播放的音源。 */
+  function startTapRow(i, keepPlaying = false) {
+    if (i < 0 || !rows().some((r, j) => j >= i && !r.exempt)) {
+      say("从选中行往后没有需要打点的行", true);
+      if (!keepPlaying) exitMode();
+      return;
+    }
+    S.session.begin(i, tapMode());
+    refresh();
+    const ci = S.snap.cursor.index;
+    select(ci);
+    S.tapRange = S.settings.tapLoop ? tapLoopRange(ci) : null;
+    if (S.tapRange) {
+      if (S.tapRange.start >= S.tapRange.end) {
+        exitMode();
+        say("本句循环范围无效，请先检查歌词时间", true);
+        return;
+      }
+      playTapRange(keepPlaying);
+    } else {
+      hub.play(Math.max(0, (rows()[ci].startMs ?? prevStart(ci) ?? 0) - PREROLL_TAP));
+    }
+    render();
+  }
+
+  function moveTapRow(dir) {
+    for (let i = S.snap.cursor.index + dir; i >= 0 && i < rows().length; i += dir) {
+      if (!rows()[i].exempt) { startTapRow(i, true); return; }
+    }
+    say(dir > 0 ? "已是最后一句" : "已是第一句");
+  }
+
+  function toggleTapLoop() {
+    S.settings.tapLoop = !S.settings.tapLoop;
+    saveSettings();
+    startTapRow(S.snap.cursor.index);
+  }
+
+  function togglePlayback() {
+    if (S.tapRange && !hub.loop && !hub.isPlaying()) playTapRange(false, hub.position());
+    else hub.toggle();
+  }
+
   function enterTap(kind) {
     if (!S.session || !needAudio()) return;
     if (S.mode === kind) { exitMode(); return; }
     exitMode();
     S.filter = "all";
-    const start = Math.max(0, S.sel);
-    S.session.begin(start, kind === "sustain" ? "sustain" : "normal");
-    refresh();
-    if (S.snap.cursor.index < 0) { say("从选中行往后没有需要打点的行", true); return; }
     S.mode = kind;
-    const ci = S.snap.cursor.index;
-    select(ci);
-    const anchor = rows()[ci].startMs ?? prevStart(ci) ?? 0;
-    hub.resume();
-    hub.play(Math.max(0, anchor - PREROLL_TAP));
-    render();
-    say(kind === "sustain" ? "拖音打点：每句敲三下——开唱、尾字开唱、唱完" : "打点：听到每句起音敲空格");
+    startTapRow(Math.max(0, S.sel));
+    if (S.mode !== kind) return;
+    if (S.tapRange && !rows().some(r => !r.exempt && r.startMs !== null)) {
+      say("还没有开唱时间，建议按 L 关闭循环，先连续打一遍");
+    } else say(kind === "sustain" ? "拖音打点：每句敲三下——开唱、尾字开唱、唱完" : "打点：听到每句起音敲空格");
   }
 
   function tap(e) {
@@ -735,7 +810,11 @@
     const heard = hub.position(e.timeStamp);
     let ok;
     try {
-      ok = act(s => s.tap(heard, S.settings.comp, hub.rate));
+      ok = act(s => {
+        const written = s.tap(heard, S.settings.comp, hub.rate);
+        if (written && S.tapRange && (S.mode === "tap" || c.point === "end")) s.begin(c.index, tapMode());
+        return written;
+      });
     } catch (err) {
       say("当前位置超出音频范围，未写入", true);
       return;
@@ -761,8 +840,13 @@
 
   function skipTail() {
     const c = S.snap.cursor;
+    // 循环中敲完三点已回到开唱，此时也可以直接去掉已录的尾部。
+    if (S.tapRange && c.point === "start" && rows()[c.index]?.tail) { removeTail(); return; }
     if (c.index < 0 || c.point === "start") { say("先敲开唱，再按 → 跳过尾部", true); return; }
-    act(s => s.skip(true), `第 ${c.index + 1} 行只记开唱`);
+    act(s => {
+      s.skip(true);
+      if (S.tapRange) s.begin(c.index, tapMode());
+    }, `第 ${c.index + 1} 行只记开唱`);
     afterCursorMove();
   }
 
@@ -838,9 +922,10 @@
     }
   }
 
-  /** 回到浏览。精修会提交未保存的微调并停止循环；打点模式退出时保持播放。 */
+  /** 回到浏览。停止循环，连续打点保持播放。 */
   function exitMode() {
     if (S.mode === "refine") { commitNudge(); hub.pause(); S.refine = null; }
+    if (S.tapRange) { hub.pause(); S.tapRange = null; }
     S.mode = "browse";
     render();
   }
@@ -1252,6 +1337,7 @@
     getLoop: () => hub.loop,
     onSeek: ms => {
       if (S.mode === "refine") exitMode();
+      if (S.tapRange && hub.loop) { playTapRange(false, ms); return; }
       hub.seek(ms);
     },
     onPick: (m, e) => {
@@ -1311,10 +1397,12 @@
 
     if (S.mode === "tap" || S.mode === "sustain") {
       if (e.code === "Space") { e.preventDefault(); if (!e.repeat) tap(e); return; }
+      if (k === "l" || k === "L") { e.preventDefault(); if (!e.repeat) toggleTapLoop(); return; }
+      if (S.tapRange && (k === "ArrowUp" || k === "ArrowDown")) { e.preventDefault(); moveTapRow(k === "ArrowUp" ? -1 : 1); return; }
       if (k === "ArrowDown") { e.preventDefault(); skipRow(); return; }
       if (k === "ArrowRight" && S.mode === "sustain") { e.preventDefault(); skipTail(); return; }
       if (k === "Backspace") { e.preventDefault(); undo(); return; }
-      if (k === "Enter") { e.preventDefault(); hub.toggle(); return; }
+      if (k === "Enter") { e.preventDefault(); togglePlayback(); return; }
       if (k === "Escape") { e.preventDefault(); exitMode(); say("已退出打点"); return; }
       return;
     }
@@ -1367,7 +1455,9 @@
         ${row(["T"], "打点")}${row(["Y"], "拖音打点")}${row(["F"], "精修选中句的开唱")}${row(["F2"], "编辑歌词和时间")}
         ${row(["Alt+←", "Alt+→"], "挪动尾段切分位置")}${row(["Ctrl+Z", "Ctrl+Y"], "撤销 / 重做")}
         <tr><td colspan="2"><b>打点 / 拖音打点</b></td></tr>
-        ${row(["空格"], "写入下一个点（拖音打点依次为开唱、尾字开唱、唱完）")}${row(["↓"], "跳过本句，留作待打点")}
+        ${row(["L"], "切换循环本句和连续打点，默认循环本句")}
+        ${row(["空格"], "记录开唱（拖音依次记录开唱、尾字开唱、唱完），循环时可在本句重敲")}
+        ${row(["↑", "↓"], "循环时换到上一句 / 下一句，保留已记录的时间")}${row(["↓"], "连续打点时跳过本句，留作待打点")}
         ${row(["→"], "拖音打点：跳过本句剩下的尾字开唱和唱完")}${row(["Backspace"], "撤销上一次打点")}
         ${row(["Enter"], "播放 / 暂停")}${row(["Esc"], "退出")}
         <tr><td colspan="2"><b>精修</b></td></tr>
@@ -1407,13 +1497,7 @@
     if (e.ctrlKey || e.metaKey) { select(i, {additive: true}); return; }
     if (e.shiftKey) { select(i, {range: true}); return; }
     if (S.mode === "tap" || S.mode === "sustain") {
-      S.session.begin(i, S.mode === "sustain" ? "sustain" : "normal");
-      refresh();
-      const ci = S.snap.cursor.index;
-      if (ci < 0) return;
-      select(ci);
-      hub.play(Math.max(0, (rows()[ci].startMs ?? prevStart(ci) ?? 0) - PREROLL_TAP));
-      renderList();
+      startTapRow(i, true);
       return;
     }
     if (S.mode === "refine") exitMode();
@@ -1434,7 +1518,7 @@
   $("rowTools").addEventListener("click", e => {
     const op = e.target.closest("button")?.dataset.op;
     if (!op || !S.snap) return;
-    if (S.mode === "refine") exitMode();
+    if (S.mode === "refine" || (S.tapRange && ["exempt", "delete", "merge", "untail"].includes(op))) exitMode();
     if (S.editing >= 0 && op !== "edit") endEdit(true);
     ({
       edit: () => startEdit(), merge: () => mergeNext(), insert: () => insertAfter(), delete: deleteRows,
@@ -1458,7 +1542,7 @@
   $("vocalOffset").onchange = e => { const v = Math.round(Number(e.target.value) || 0); hub.setVocalOffset(v); wave.setVocalOffset(v); };
   segClick($("wfSeg"), b => { if (b.dataset.wf === "vocal" && !hub.vocal) return false; wave.setSource(b.dataset.wf); });
 
-  $("playBtn").onclick = () => { if (needAudio()) { if (S.mode === "refine") exitMode(); else hub.toggle(); } };
+  $("playBtn").onclick = () => { if (needAudio()) { if (S.mode === "refine") exitMode(); else togglePlayback(); } };
   segClick($("rateSeg"), b => { hub.setRate(Number(b.dataset.rate)); say(`播放速度 ${b.dataset.rate}×（直接变速，音调随之变化；写入的时间仍是原曲位置）`); });
   $("modeSeg").addEventListener("click", e => {
     const m = e.target.closest("button")?.dataset.mode;

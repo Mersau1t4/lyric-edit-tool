@@ -125,6 +125,9 @@ button.chip:hover:not(:disabled) { filter: brightness(1.15); }
 .modebar.sustain .t { color: var(--sustain); }
 .modebar.refine .t { color: var(--refine); }
 .modebar .keys { color: var(--muted); font-size: 12px; overflow: hidden; text-overflow: ellipsis; }
+.modebar .switch { flex: none; margin-left: auto; }
+.modebar.sustain { flex-wrap: wrap; row-gap: 6px; }
+.modebar .tap-note { flex-basis: 100%; color: var(--muted); font-size: 12px; }
 .steps { display: flex; align-items: center; gap: 6px; }
 .step { display: inline-flex; align-items: center; gap: 6px; height: 24px; padding: 0 10px; border-radius: 999px; font-size: 12px; border: 1px solid var(--line-2); color: var(--muted); }
 .step.done { color: var(--sustain); border-color: rgba(181, 146, 255, .4); }

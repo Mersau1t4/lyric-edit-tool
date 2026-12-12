@@ -1,7 +1,7 @@
 /*
  * 页面音频层。主轨和人声辅轨各用一个 LyricTransport（src/transport.js），
  * 通过包装的 context 把声音接到各自的音量节点，以便调节混音与人声的比例。
- * 另外负责：精修循环、标记提示音、节拍器校准。时间基准始终是主轨。
+ * 另外负责：打点和精修循环、标记提示音、节拍器校准。时间基准始终是主轨。
  */
 (() => {
   "use strict";
@@ -26,7 +26,7 @@
       this.vocalOffset = 0;
       this.balance = 0;   // 0 只听混音，1 只听人声
       this.rate = 1;
-      this.loop = null;   // {start, end, click, timer}
+      this.loop = null;   // {start, end, click, timer, onRepeat}
       this.clickOn = true;
       this.extraSources = [];
     }
@@ -64,21 +64,25 @@
 
     async loadVocal(file) {
       const buffer = await this.decode(file);
+      const loop = this.loop;
       const wasPlaying = this.isPlaying();
       this.stopAll();
       this.vocal = {buffer, name: file.name, deck: LyricTransport.create(routed(this.ctx, this.vocalGain), buffer)};
       this.vocal.deck.setRate(this.rate);
       this._applyBalance();
-      if (wasPlaying) this.play();
+      if (loop) this._repeatLoop(loop);
+      else if (wasPlaying) this.play();
       return buffer;
     }
 
     removeVocal() {
+      const loop = this.loop;
       const wasPlaying = this.isPlaying();
       this.stopAll();
       this.vocal = null;
       this._applyBalance();
-      if (wasPlaying) this.play();
+      if (loop) this._repeatLoop(loop);
+      else if (wasPlaying) this.play();
     }
 
     get duration() { return this.main ? this.main.deck.durationMs : 0; }
@@ -157,26 +161,33 @@
       this.vocal?.deck.pause();
       this.main.deck.setRate(rate);
       this.vocal?.deck.setRate(rate);
-      if (loop) this.playLoop(loop.start, loop.end, loop.click);
+      if (loop) this._repeatLoop(loop);
       else if (playing) this.play(pos);
       else this.main.deck.seek(pos);
     }
 
-    /** 循环播放 [start, end]，click 处混入提示音。到结尾后从 start 重来。 */
-    playLoop(start, end, click) {
+    /** from 用于暂停后续播。换句时可保留区间内正在播放的音源，只改重播计时。 */
+    playLoop(start, end, click, {from = start, keepPlaying = false, onRepeat = null} = {}) {
       if (!this.main) return;
+      const pos = this.position();
+      const keep = keepPlaying && this.isPlaying() && pos >= start && pos < end;
       this._stopLoop();
-      const loop = {start, end, click, timer: null};
+      if (keep) from = pos;
+      else this._play(from);
+      if (this.clickOn && click !== null && click >= from && click <= end) {
+        this.clickAt(this.ctx.currentTime + (click - from) / 1000 / this.rate);
+      }
+      const loop = {start, end, click, onRepeat};
       this.loop = loop;
-      const once = () => {
-        if (this.loop !== loop) return;
-        this._play(start);
-        if (this.clickOn && click !== null && click >= start && click <= end) {
-          this.clickAt(this.ctx.currentTime + (click - start) / 1000 / this.rate);
-        }
-        loop.timer = setTimeout(once, Math.max(50, (end - start) / this.rate));
-      };
-      once();
+      loop.timer = setTimeout(() => {
+        if (this.loop === loop) this._repeatLoop(loop);
+      }, Math.max(50, (end - from) / this.rate));
+    }
+
+    // 打点由页面根据最新歌词启动下一轮，精修沿用固定范围。
+    _repeatLoop(loop) {
+      if (loop.onRepeat) loop.onRepeat();
+      else this.playLoop(loop.start, loop.end, loop.click);
     }
 
     _stopLoop() {
