@@ -309,3 +309,10 @@ dialog .actions { display: flex; justify-content: flex-end; gap: 8px; padding: 1
   .tl-hint, .legend { display: none; }
   .progress .bar { width: 90px; }
 }
+@media (max-width: 1120px) {
+  body { grid-template-columns: minmax(0, 1fr); overflow-x: auto; }
+  .transport, .top { gap: 6px; padding-inline: 10px; }
+  .clock { min-width: 176px; }
+  .transport .seg button { padding-inline: 7px; }
+  .rowbar { overflow-x: auto; }
+}

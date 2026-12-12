@@ -100,7 +100,7 @@
     const n = rows().length;
     if (S.sel >= n) S.sel = n - 1;
     if (S.sel < 0 && n) S.sel = 0;
-    for (const i of [...S.multi]) if (i >= n) S.multi.delete(i);
+    reconcileFilter();
     buildMarkers();
   }
 
@@ -189,9 +189,18 @@
     const n = rows().length;
     if (!n) return;
     i = Math.max(0, Math.min(n - 1, i));
+    if ((S.mode === "tap" || S.mode === "sustain") && (i !== S.snap.cursor.index || additive || range)) exitMode();
+    // 时间轴、冲突跳转等入口可以明确定位到筛选外的行。
+    if (!rowFilter()(i)) {
+      S.filter = "all";
+      renderList();
+    }
     if (range && S.sel >= 0) {
       S.multi = new Set();
-      for (let k = Math.min(S.sel, i); k <= Math.max(S.sel, i); k++) S.multi.add(k);
+      const show = rowFilter();
+      for (let k = Math.min(S.sel, i); k <= Math.max(S.sel, i); k++) {
+        if (show(k)) S.multi.add(k);
+      }
     } else if (additive) {
       if (!S.multi.size && S.sel >= 0) S.multi.add(S.sel);
       if (S.multi.has(i) && S.multi.size > 1) S.multi.delete(i); else S.multi.add(i);
@@ -275,6 +284,7 @@
     const show = !!(d?.document?.rows?.length && !same);
     $("draftCard").hidden = !show;
     if (!show) return;
+    $("draftTitle").textContent = d.dirty ? "未导出的草稿 · 载入同一音频后可恢复" : "最近会话 · 载入同一音频后可恢复";
     const total = d.document.rows.filter(r => !r.exempt).length;
     let pend = total;
     try { pend = LyricLrc.inspect(d.document).pending.length; } catch { /* 草稿损坏时按全部待打点显示 */ }
@@ -311,7 +321,7 @@
     for (const b of $("rowTools").querySelectorAll("button")) {
       const op = b.dataset.op;
       let ok = has;
-      if (op === "merge") ok = has && S.sel < rows().length - 1;
+      if (op === "merge") ok = has && S.sel < rows().length - 1 && rowFilter()(S.sel + 1);
       if (["tailLeft", "tailRight", "untail"].includes(op)) ok = has && !!row.tail;
       b.disabled = !ok;
     }
@@ -333,6 +343,7 @@
   };
   const kbdHtml = keys => keys.split(" ").map(k => `<kbd>${esc(k)}</kbd>`).join("");
   function renderMode() {
+    for (const button of $("filterSeg").children) button.disabled = S.mode === "tap" || S.mode === "sustain";
     document.body.dataset.mode = S.mode;
     for (const b of $("modeSeg").children) b.classList.toggle("on", b.dataset.mode === S.mode);
     $("hint").innerHTML = MODE_KEYS[S.mode].map(([k, v]) => `<span class="k">${kbdHtml(k)}${esc(v)}</span>`).join("");
@@ -400,11 +411,20 @@
     return () => true;
   }
 
-  function renderList() {
-    const list = $("list");
-    // 筛到的行都处理完了，就回到全部。
+  function reconcileFilter() {
     if (S.filter === "pending" && !S.issues.pending.length) S.filter = "all";
     if (S.filter === "conflict" && !S.issues.conflicts.length) S.filter = "all";
+    const show = rowFilter(), n = rows().length;
+    for (const i of S.multi) if (i >= n || !show(i)) S.multi.delete(i);
+    if (n && !show(S.sel)) {
+      const next = rows().findIndex((_, i) => i >= S.sel && show(i));
+      S.sel = next >= 0 ? next : rows().findLastIndex((_, i) => show(i));
+      S.multi.clear();
+    }
+  }
+
+  function renderList() {
+    const list = $("list");
     for (const b of $("filterSeg").children) b.classList.toggle("on", b.dataset.filter === S.filter);
     const show = rowFilter();
     const frag = document.createDocumentFragment();
@@ -611,7 +631,8 @@
       adjustCursor(d, c => (set.has(c) ? -1 : c - del.filter(k => k < c).length));
     }), `已删除第 ${U.compactLines(del.map(k => k + 1))} 行（可撤销）`);
     S.multi.clear();
-    select(Math.min(del[0], rows().length - 1));
+    if (S.filter === "all") select(Math.min(del[0], rows().length - 1));
+    else select(S.sel);
   }
 
   function toggleExempt() {
@@ -908,6 +929,7 @@
     }
     download(res.text, exportName(plain));
     S.dirty = false;
+    saveDraft();
     say(answer === "estimate" ? `已导出；第 ${U.compactLines(pending)} 行为估算时间` : "已导出");
   }
 
@@ -1452,10 +1474,13 @@
     if (!f || !S.snap) return;
     if (f === "pending" && !S.issues.pending.length) { say("没有待打点的行"); return; }
     if (f === "conflict" && !S.issues.conflicts.length) { say("没有冲突"); return; }
+    if (S.editing >= 0) endEdit(true);
+    if (S.mode === "refine") exitMode();
     S.filter = f;
-    renderList();
-    const show = rowFilter();
-    if (!show(S.sel)) { const first = rows().findIndex((_, i) => show(i)); if (first >= 0) select(first); }
+    reconcileFilter();
+    buildMarkers();
+    render();
+    scrollToRow(S.sel);
   });
   for (const b of document.querySelectorAll("[data-open]")) b.onclick = () => $(b.dataset.open === "audio" ? "audioInput" : "lyricsInput").click();
   $("refWhich").addEventListener("click", e => {

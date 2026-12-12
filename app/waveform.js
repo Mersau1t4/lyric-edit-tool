@@ -349,6 +349,7 @@
       const px = this.x(pos);
       const cut = this.duration ? Math.round(clamp(this.x(this.o.getPosition()), 0, W)) : 0;
       if (cut !== this._cut) { this.played.style.clipPath = `inset(0 ${W - cut}px 0 0)`; this._cut = cut; }
+      this.headLabel = null;
       if (this.duration && px >= -40 && px <= W + 40) {
         const color = head !== null ? "#ffc83d" : "#ff5a5a";
         const xs = Math.round(px) + 0.5;
@@ -357,6 +358,7 @@
         ctx.font = "600 11px " + FONT; ctx.textBaseline = "middle";
         const label = fmt(pos), w = Math.max(68, ctx.measureText(label).width + 12);
         const bx = clamp(xs - w / 2, 1, W - w - 1);
+        this.headLabel = {left: bx, right: bx + w};
         ctx.fillStyle = color; roundRect(ctx, bx, 3, w, 17, 4); ctx.fill();
         ctx.fillStyle = head !== null ? "#1a1405" : "#fff"; ctx.textAlign = "center";
         ctx.fillText(label, bx + w / 2, 12); ctx.textAlign = "left";
@@ -394,8 +396,9 @@
     /** 是否按在播放线上：时间刻度里的时间牌总能按到；其他地方要比最近的标记更近，重合时让给标记。 */
     _headHit(px, py) {
       if (!this.duration) return false;
+      if (py >= 3 && py <= 20 && this.headLabel && px >= this.headLabel.left && px <= this.headLabel.right) return true;
       const d = Math.abs(this.x(this.o.getPosition()) - px);
-      if (d > (py < TOP ? 36 : 5)) return false;
+      if (d > 5) return false;
       if (py < TOP) return true;
       const m = this._hit(px);
       return !m || d < Math.abs(this.x(m.ms) - px);

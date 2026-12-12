@@ -48,8 +48,15 @@ test("拖动播放线", {timeout: 120000}, async t => {
     await page.mouse.move(x, waveY); await page.mouse.down();
     await page.mouse.move(box.x + box.width - 4, waveY, {steps: 8});
     await page.waitForTimeout(600);
-    const v = await view(), pv = await ev(() => __lyricTimer.wave.headPreview());
+    const v = await view();
+    // 自动滚动会持续到真正松手。从 pointerup 捕获阶段取最后一帧，避免跨进程读数期间又滚一帧。
+    await ev(() => {
+      window.addEventListener("pointerup", () => {
+        window.releasePreview = __lyricTimer.wave.headPreview();
+      }, {capture: true, once: true});
+    });
     await page.mouse.up(); await page.waitForTimeout(50);
+    const pv = await ev(() => window.releasePreview);
     check("拖到边缘不动时视图持续滚动", v[0] > 1000 && pv > 10000, `${JSON.stringify(v)} ${pv}`);
     check("滚动后松手跳到预览位置", Math.abs(await pos() - pv) < 30);
 
